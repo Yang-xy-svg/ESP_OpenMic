@@ -1,0 +1,39 @@
+# Build and generated output
+build/
+Debug/
+Release/
+CMakeFiles/
+cmake-build-*/
+*.o
+*.a
+*.elf
+*.map
+*.bin
+*.hex
+*.uf2
+*.log
+*.dSYM/
+
+# Local configuration and secrets
+sdkconfig
+sdkconfig.old
+*.pem
+*.key
+.env
+.env.*
+
+# IDE and OS files
+.vscode/*.user
+.idea/
+*.swp
+*~
+.DS_Store
+
+# Generated project files
+managed_components/
+dependencies.lock
+.history/
+
+# Generated settings
+**/settings.c
+**/settings.h
