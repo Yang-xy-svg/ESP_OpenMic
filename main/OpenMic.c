@@ -499,6 +499,14 @@ usb_on (void)
 {                               // Enable USB Mass Storage
    if (!sdusb || b.usbmsc)
       return;
+   // The Recorder board uses its Type-C connection for power and the
+   // USB Serial/JTAG log while recording.  Never replace that connection
+   // with a mass-storage device while VBUS is present.
+   if (vbus.set && revk_gpio_get (vbus))
+   {
+      ESP_LOGI (TAG, "USB storage disabled while Type-C power is connected");
+      return;
+   }
    if (card)
    {                            // Switch to USB based mount
       sd_unmount ();
