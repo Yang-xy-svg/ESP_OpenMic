@@ -8,6 +8,7 @@ static const char TAG[] = "OpenMic";
 #include "esp_task_wdt.h"
 #include <netdb.h>
 #include <driver/gpio.h>
+#include <sys/time.h>
 #include <driver/uart.h>
 #include <driver/i2c.h>
 #include <driver/i2s_std.h>
@@ -2083,8 +2084,19 @@ app_main ()
          .mic_tested = b.mictested,
          .mic_l_ok = b.micokl,
          .mic_r_ok = b.micokr,
+         .charging = b.charging,
+         .usb_power = b.vbus,
       };
       openmic_ble_status_update (&ble_status);
+      /* The phone is the best clock available: it is normally network synced,
+       * and unlike NTP it works with no WiFi at all. */
+      uint32_t ble_time;
+      if (openmic_ble_time_pending (&ble_time))
+      {
+         struct timeval tv = {.tv_sec = ble_time };
+         if (!settimeofday (&tv, NULL))
+            ESP_LOGE (TAG, "Time set from phone");
+      }
       if (openmic_ble_wifi_on_requested ())
          revk_enable_wifi ();
       if (openmic_ble_wifi_off_requested ())

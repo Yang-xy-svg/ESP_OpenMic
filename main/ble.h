@@ -2,6 +2,7 @@
 #define OPENMIC_BLE_H
 
 #include <stdbool.h>
+#include <stdint.h>
 
 typedef struct
 {
@@ -15,6 +16,11 @@ typedef struct
    bool mic_tested;
    bool mic_l_ok;
    bool mic_r_ok;
+   /* Charging state from the TP4054 CHRG pin, and whether USB power is present.
+    * Both are reported because "cable in" and "actually charging" differ: with a
+    * full battery the cable is in but no charge current flows. */
+   bool charging;
+   bool usb_power;
 } openmic_ble_status_t;
 
 void openmic_ble_init (void);
@@ -23,5 +29,10 @@ bool openmic_ble_wifi_on_requested (void);
 bool openmic_ble_wifi_off_requested (void);
 bool openmic_ble_record_start_requested (void);
 bool openmic_ble_record_stop_requested (void);
+
+/* Fetches a pending wall clock time (Unix seconds, UTC) written by the phone.
+ * Returns false when nothing new has been set, so the caller can poll it every
+ * loop without doing anything until the phone sends a time. */
+bool openmic_ble_time_pending (uint32_t *utc_seconds);
 
 #endif

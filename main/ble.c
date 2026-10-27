@@ -26,12 +26,14 @@ void ble_store_config_init (void);
 #define OPENMIC_BLE_CHR_STATUS    0xFFF1
 #define OPENMIC_BLE_CHR_WIFI_IP   0xFFF2
 #define OPENMIC_BLE_CHR_COMMAND   0xFFF3
+#define OPENMIC_BLE_CHR_TIME      0xFFF4
 
 /* Status JSON buffer. The document is built with snprintf, which truncates
  * silently, and a truncated document is not parseable JSON at all - so this
  * must stay comfortably above the longest possible status string. Worst case
- * today is about 117 bytes ("UNMOUNTED" plus a full IPv4 address); the MTU is
- * negotiated at 256, so a payload of this size is safe to notify. */
+ * today is about 140 bytes ("UNMOUNTED" plus a full IPv4 address plus both
+ * booleans); the MTU is negotiated at 256, so a payload of this size is safe
+ * to notify. */
 #define OPENMIC_BLE_STATUS_MAX    192
 #define OPENMIC_BLE_IP_MAX        24
 #define OPENMIC_BLE_COMMAND_MAX   16
@@ -45,12 +47,19 @@ static const char TAG[] = "OpenMicBLE";
 static uint16_t status_handle;
 static uint16_t wifi_ip_handle;
 static uint16_t command_handle;
+static uint16_t time_handle;
 static uint16_t connection = BLE_HS_CONN_HANDLE_NONE;
 static uint8_t own_addr_type;
 static volatile bool wifi_on_requested;
 static volatile bool wifi_off_requested;
 static volatile bool record_start_requested;
 static volatile bool record_stop_requested;
+
+/* Wall clock written by the phone, in Unix seconds UTC. Handed over with a flag
+ * rather than applied from the GATT callback: settimeofday() belongs on the
+ * application side, and the callback runs on the NimBLE host task. */
+static volatile bool time_set_requested;
+static volatile uint32_t time_set_value;
 
 /* Notifications are only sent once the phone subscribed, and at most once a
  * second: every notify is an ATT transaction on a link that shares the radio
@@ -93,6 +102,15 @@ static const struct ble_gatt_svc_def openmic_ble_svcs[] = {
             .access_cb = openmic_ble_access,
             .flags = BLE_GATT_CHR_F_READ | BLE_GATT_CHR_F_WRITE,
             .val_handle = &command_handle,
+         },
+         {
+            /* Wall clock, 4 bytes little endian Unix seconds (UTC). Write only:
+             * the device never needs to report time back, and status already
+             * tells the phone what it needs to know. */
+            .uuid = BLE_UUID16_DECLARE (OPENMIC_BLE_CHR_TIME),
+            .access_cb = openmic_ble_access,
+            .flags = BLE_GATT_CHR_F_WRITE,
+            .val_handle = &time_handle,
          },
          {
             0,
@@ -278,6 +296,31 @@ openmic_ble_access (uint16_t conn_handle, uint16_t attr_handle,
       return 0;
    }
 
+   if (ctxt->op == BLE_GATT_ACCESS_OP_WRITE_CHR && attr_handle == time_handle)
+   {
+      /* Four bytes, little endian Unix seconds. Reject anything else rather
+       * than guessing: a wrong clock silently renames every later recording. */
+      uint16_t length = OS_MBUF_PKTLEN (ctxt->om);
+      uint8_t buf[4];
+      if (length != sizeof (buf))
+         return BLE_ATT_ERR_INVALID_ATTR_VALUE_LEN;
+      rc = ble_hs_mbuf_to_flat (ctxt->om, buf, sizeof (buf), &length);
+      if (rc)
+         return BLE_ATT_ERR_UNLIKELY;
+      uint32_t seconds = (uint32_t) buf[0] | ((uint32_t) buf[1] << 8) |
+                         ((uint32_t) buf[2] << 16) | ((uint32_t) buf[3] << 24);
+      /* Sanity check: anything before 2020 is a clock that was never set, and
+       * accepting it would put nonsense in the file names. */
+      if (seconds < 1577836800u)
+      {
+         ESP_LOGW (TAG, "time rejected as implausible");
+         return BLE_ATT_ERR_VALUE_NOT_ALLOWED;
+      }
+      time_set_value = seconds;
+      time_set_requested = true;
+      return 0;
+   }
+
    (void) uuid;
    return BLE_ATT_ERR_UNLIKELY;
 }
@@ -296,6 +339,9 @@ openmic_ble_gatt_register_cb (struct ble_gatt_register_ctxt *ctxt, void *arg)
       else if (ble_uuid_cmp (ctxt->chr.chr_def->uuid,
                              BLE_UUID16_DECLARE (OPENMIC_BLE_CHR_COMMAND)) == 0)
          command_handle = ctxt->chr.val_handle;
+      else if (ble_uuid_cmp (ctxt->chr.chr_def->uuid,
+                             BLE_UUID16_DECLARE (OPENMIC_BLE_CHR_TIME)) == 0)
+         time_handle = ctxt->chr.val_handle;
    }
 }
 
@@ -370,8 +416,9 @@ openmic_ble_refresh (const openmic_ble_status_t *status)
 
    snprintf (status_value, sizeof (status_value),
              "{\"record\":\"%s\",\"sdcard\":\"%s\",\"wifi\":\"%s\",\"battery_mv\":%d,"
-             "\"mic_l\":\"%s\",\"mic_r\":\"%s\"}",
-             record, sdcard, ip, battery, micl, micr);
+             "\"mic_l\":\"%s\",\"mic_r\":\"%s\",\"charging\":%d,\"usb\":%d}",
+             record, sdcard, ip, battery, micl, micr,
+             status->charging ? 1 : 0, status->usb_power ? 1 : 0);
    strncpy (wifi_ip_value, ip, sizeof (wifi_ip_value) - 1);
    wifi_ip_value[sizeof (wifi_ip_value) - 1] = 0;
 
@@ -485,4 +532,15 @@ openmic_ble_record_stop_requested (void)
    bool requested = record_stop_requested;
    record_stop_requested = false;
    return requested;
+}
+
+bool
+openmic_ble_time_pending (uint32_t *utc_seconds)
+{
+   if (!time_set_requested)
+      return false;
+   if (utc_seconds)
+      *utc_seconds = time_set_value;
+   time_set_requested = false;
+   return true;
 }
