@@ -25,6 +25,7 @@ beta:
 	git commit -a -m Beta
 	git push
 	git lfs prune
+	@make send
 
 issue:	
 	-git pull
