@@ -6,6 +6,15 @@
 #include <stdlib.h>
 #include <string.h>
 
+/* getpid() below builds the temporary file name. It lives in <process.h> on
+   MinGW and <unistd.h> on POSIX, so include the right one rather than relying
+   on an implicit declaration. */
+#ifdef _WIN32
+#include <process.h>
+#else
+#include <unistd.h>
+#endif
+
 /* open_memstream() - POSIX, missing on MinGW. Backed by a tmpfile, contents
    copied to a malloc'd buffer on fclose. fclose is macro-redirected so we can
    intercept; must therefore be included after <stdio.h> only. */
