@@ -1923,10 +1923,33 @@ chg_task (void *p)
       if (adc.set && !tick)
       {
          tick = 10;
-         int volt = 0;
-         adc_oneshot_read (adc_handle, adc_channel, &volt);
-         adc_oneshot_get_calibrated_result (adc_handle, adc_cali_handle, adc_channel, &volt);
-         voltage = volt * ADC_SCALE;
+         /* The battery is measured through a 3:1 divider, so ADC noise is
+          * multiplied by three and reaches the reading as well over a hundred
+          * millivolts. A single sample at 1 Hz is not stable enough for that:
+          * the reporting code rounds to 100 mV and only moves once the value is
+          * 150 mV away, so one noisy sample made the reported voltage hop
+          * between two steps every few seconds and notify the phone each time.
+          * Average a short burst, then smooth across bursts. */
+         int32_t sum = 0;
+         int count = 0;
+         for (int i = 0; i < 8; i++)
+         {
+            int volt = 0;
+            if (!adc_oneshot_get_calibrated_result (adc_handle, adc_cali_handle, adc_channel, &volt))
+            {
+               sum += volt;
+               count++;
+            }
+            usleep (1000);
+         }
+         if (count)
+         {
+            int32_t mv = (sum / count) * ADC_SCALE;
+            /* Quarter weight at 1 Hz is a four second time constant: quick
+             * enough to follow a real discharge, slow enough to hide the
+             * remaining jitter. */
+            voltage = isfinite (voltage) ? (voltage * 3 + mv) / 4 : mv;
+         }
       }
       usleep (100000);
       tick--;
