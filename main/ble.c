@@ -330,6 +330,12 @@ openmic_ble_gatt_register_cb (struct ble_gatt_register_ctxt *ctxt, void *arg)
 {
    if (ctxt->op == BLE_GATT_REGISTER_OP_CHR)
    {
+      /* Logged at error level because every OpenMic log is: this line is the
+       * only way to tell "the characteristic is missing from the table" apart
+       * from "the phone is showing a cached table", which look identical from
+       * the app side and need opposite fixes. */
+      ESP_LOGE (TAG, "gatt chr 0x%04X handle=%d",
+                ble_uuid_u16 (ctxt->chr.chr_def->uuid), ctxt->chr.val_handle);
       if (ble_uuid_cmp (ctxt->chr.chr_def->uuid,
                         BLE_UUID16_DECLARE (OPENMIC_BLE_CHR_STATUS)) == 0)
          status_handle = ctxt->chr.val_handle;
