@@ -204,7 +204,14 @@ openmic_ble_gap_event (struct ble_gap_event *event, void *arg)
       return 0;
 
    case BLE_GAP_EVENT_ADV_COMPLETE:
-      openmic_ble_advertise ();
+      /* This fires both on an advertising timeout and when advertising stopped
+       * because a phone connected. Only restart it in the first case: leaving
+       * it running while connected would let a second phone join, and the code
+       * tracks a single connection handle, so the second one would redirect
+       * notifications away from the first. It also keeps the radio busy for no
+       * reason, which costs power and WiFi airtime. */
+      if (connection == BLE_HS_CONN_HANDLE_NONE)
+         openmic_ble_advertise ();
       return 0;
 
    case BLE_GAP_EVENT_MTU:

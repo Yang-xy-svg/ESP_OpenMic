@@ -1410,9 +1410,16 @@ mic_task (void *arg)
                }
                l = sqrt (l / (micsamples / 2));
                r = sqrt (r / (micsamples / 2));
-               if (l > 500)
+               /* The threshold has to separate "no microphone" from "quiet
+                * room", and those are far apart: an unpopulated channel reads
+                * about 0, while a working pair measured 458..804 here across
+                * several boots depending on how noisy the room was. The old
+                * value of 500 sat inside that range, so a quiet room reported
+                * a fault on a microphone that records perfectly well. 300 is
+                * still far above the zero an absent microphone produces. */
+               if (l > 300)
                   b.micokl = 1; // Level based on using 4->2 with gain set for test mode
-               if (r > 500)
+               if (r > 300)
                   b.micokr = 1;
                /* Results are only meaningful from here on; before this point
                 * both flags read as 0, which a client would mistake for faults. */
