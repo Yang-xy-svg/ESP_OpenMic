@@ -290,6 +290,25 @@ openmic_ble_access (uint16_t conn_handle, uint16_t attr_handle,
       {
          record_stop_requested = true;
          strcpy (command_value, "REC_OFF");
+      } else if (!strncasecmp (command_value, "TIME:", 5))
+      {
+         /* The clock also has a dedicated characteristic, but Android caches
+          * the service table per device, so a phone that connected before that
+          * characteristic existed never sees it and the clock is never set.
+          * Accepting the same value here means the time can always be set
+          * through a characteristic every phone already knows about.
+          * "TIME:" plus ten digits is 15 characters, which is exactly what the
+          * 16 byte buffer holds. */
+         uint32_t seconds = (uint32_t) strtoul (command_value + 5, NULL, 10);
+         if (seconds < 1577836800u)
+         {
+            ESP_LOGW (TAG, "time rejected as implausible");
+            command_value[0] = 0;
+            return BLE_ATT_ERR_VALUE_NOT_ALLOWED;
+         }
+         time_set_value = seconds;
+         time_set_requested = true;
+         strcpy (command_value, "TIME:OK");
       } else
       {
          /* Answer an unrecognised command with an ATT error instead of
