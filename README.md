@@ -39,7 +39,12 @@
 >
 > ### 构建前必须应用的子模块补丁
 >
-> `components/ESP32-RevK` 有一处本地改动：ESP-IDF 5.5 没有 `IP_EVENT_NETIF_UP/DOWN`，需加条件编译保护。补丁见 [`patches/esp32-revk-idf55.patch`](patches/esp32-revk-idf55.patch)。
+> `components/ESP32-RevK` 有两处本地改动，见 [`patches/esp32-revk-idf55.patch`](patches/esp32-revk-idf55.patch)：
+>
+> | 改动 | 原因 |
+> |---|---|
+> | `IP_EVENT_NETIF_UP/DOWN` 加条件编译保护 | ESP-IDF 5.5 没有这两个事件，不保护会编译失败 |
+> | 新增 `revk_ap_start()` / `revk_ap_stop()` | 原有的 `revk_enable_ap()` 只清一个标志，且要求射频已经启动；WiFi 默认关闭时它完全不生效 |
 >
 > ```bash
 > git submodule update --init --recursive

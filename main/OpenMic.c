@@ -2179,15 +2179,16 @@ app_main ()
       if (openmic_ble_ap_on_requested ())
       {
          /* The automatic AP only starts when joining a network fails, which
-          * never happens while the radio is deliberately off. This gives the
-          * phone a way to ask for the configuration hotspot directly. */
+          * never happens while the radio is deliberately off. revk_enable_ap()
+          * would only clear a flag that is already clear, so start it here. */
          ESP_LOGE (TAG, "AP requested over BLE");
-         revk_enable_ap ();
+         revk_ap_start ();
       }
       if (openmic_ble_ap_off_requested ())
       {
          ESP_LOGE (TAG, "AP off requested over BLE");
          revk_disable_ap ();
+         revk_ap_stop ();
       }
       {
          char ssid[33];

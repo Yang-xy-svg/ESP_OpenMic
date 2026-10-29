@@ -1,5 +1,22 @@
-﻿diff --git a/revk.c b/revk.c
-index df1f53f..c240cc6 100644
+diff --git a/include/revk.h b/include/revk.h
+index 2b00c5f..d108606 100644
+--- a/include/revk.h
++++ b/include/revk.h
+@@ -315,6 +315,12 @@ void revk_enable_wifi (void);
+ void revk_disable_wifi (void);
+ void revk_enable_ap (void);
+ void revk_disable_ap (void);
++/* Start or stop the configuration AP immediately.
++ *
++ * The enable/disable pair above only moves a flag that the once-a-second loop
++ * reads, which is not enough when the radio has been closed to save power. */
++void revk_ap_start (void);
++void revk_ap_stop (void);
+ void revk_enable_settings (void);
+ void revk_disable_settings (void);
+ 
+diff --git a/revk.c b/revk.c
+index df1f53f..eda8ec7 100644
 --- a/revk.c
 +++ b/revk.c
 @@ -1857,10 +1857,15 @@ ip_event_handler (void *arg, esp_event_base_t event_base, int32_t event_id, void
@@ -18,3 +35,48 @@ index df1f53f..c240cc6 100644
        case IP_EVENT_ETH_LOST_IP:
           break;
        default:
+@@ -5402,6 +5407,44 @@ ap_stop (void)
+ #endif
+    esp_wifi_set_mode (mode == WIFI_MODE_APSTA ? WIFI_MODE_STA : WIFI_MODE_NULL);
+ }
++
++/* Start the configuration AP on demand.
++ *
++ * revk_enable_ap() only clears a flag that the once-a-second loop reads, so it
++ * does nothing when that flag is already clear and nothing when ap.wait is zero.
++ * It also assumes the radio is up, which is not the case once revk_wifi_close()
++ * has called esp_wifi_deinit() to save power. This brings the driver back for
++ * the AP alone and then starts it, which is what the BLE AP_ON command needs.
++ */
++void
++revk_ap_start (void)
++{
++   if (!ap_netif)
++      return;
++   wifi_mode_t mode = WIFI_MODE_NULL;
++   char loaded = (esp_wifi_get_mode (&mode) == ESP_OK && mode != WIFI_MODE_NULL);
++   if (!loaded)
++   {                            // Radio closed, load the driver again
++      wifi_init_config_t cfg = WIFI_INIT_CONFIG_DEFAULT ();
++      esp_err_t e = esp_wifi_init (&cfg);
++      if (e)
++      {
++         ESP_LOGE (TAG, "AP start: deinit driver %s", esp_err_to_name (e));
++         return;
++      }
++   }
++   ap_start ();
++   if (!loaded)
++      REVK_ERR_CHECK (esp_wifi_start ());
++   if (aptime)
++      apstoptime = uptime () + aptime;
++}
++
++void
++revk_ap_stop (void)
++{                               // Stop the AP now rather than at the next timeout
++   ap_stop ();
++}
+ #endif
+ 
+ int8_t
