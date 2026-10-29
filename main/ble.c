@@ -36,7 +36,10 @@ void ble_store_config_init (void);
  * to notify. */
 #define OPENMIC_BLE_STATUS_MAX    192
 #define OPENMIC_BLE_IP_MAX        24
-#define OPENMIC_BLE_COMMAND_MAX   16
+/* Large enough for "WIFI_SET:" plus a 32 byte SSID, a comma and a 63 byte
+ * password, which is the longest command this service accepts. The negotiated
+ * MTU is 256, so there is room to spare. */
+#define OPENMIC_BLE_COMMAND_MAX   128
 #define OPENMIC_BLE_NAME_MAX      24
 /* Legacy advertising packet is 31 bytes: 3 for flags, 4 for the 16-bit UUID
  * and 2 for the name header leave 22 bytes for the name itself. */
@@ -54,6 +57,11 @@ static volatile bool wifi_on_requested;
 static volatile bool wifi_off_requested;
 static volatile bool record_start_requested;
 static volatile bool record_stop_requested;
+static volatile bool ap_on_requested;
+static volatile bool ap_off_requested;
+static volatile bool wifi_credentials_pending;
+static char pending_ssid[33];
+static char pending_pass[64];
 
 /* Wall clock written by the phone, in Unix seconds UTC. Handed over with a flag
  * rather than applied from the GATT callback: settimeofday() belongs on the
@@ -309,6 +317,38 @@ openmic_ble_access (uint16_t conn_handle, uint16_t attr_handle,
          time_set_value = seconds;
          time_set_requested = true;
          strcpy (command_value, "TIME:OK");
+      } else if (!strcasecmp (command_value, "AP_ON"))
+      {
+         ap_on_requested = true;
+         strcpy (command_value, "AP_ON");
+      } else if (!strcasecmp (command_value, "AP_OFF"))
+      {
+         ap_off_requested = true;
+         strcpy (command_value, "AP_OFF");
+      } else if (!strncasecmp (command_value, "WIFI_SET:", 9))
+      {
+         /* "WIFI_SET:<ssid>,<password>". Carrying the credentials over BLE is
+          * what makes it possible to keep the radio off by default: without it
+          * a device that never joins a network could never be told which one
+          * to join.
+          *
+          * An empty password is allowed on purpose: open networks exist, and
+          * the comma is the only separator, so it also covers "WIFI_SET:ssid,". */
+         char *ssid = command_value + 9;
+         char *comma = strchr (ssid, ',');
+         if (!comma || comma == ssid || strlen (ssid) > 32 || strlen (comma + 1) > 63)
+         {
+            ESP_LOGW (TAG, "WIFI_SET rejected: bad arguments");
+            command_value[0] = 0;
+            return BLE_ATT_ERR_VALUE_NOT_ALLOWED;
+         }
+         *comma = 0;
+         strncpy (pending_ssid, ssid, sizeof (pending_ssid) - 1);
+         pending_ssid[sizeof (pending_ssid) - 1] = 0;
+         strncpy (pending_pass, comma + 1, sizeof (pending_pass) - 1);
+         pending_pass[sizeof (pending_pass) - 1] = 0;
+         wifi_credentials_pending = true;
+         strcpy (command_value, "WIFI_SET:OK");
       } else
       {
          /* Answer an unrecognised command with an ATT error instead of
@@ -440,6 +480,10 @@ openmic_ble_refresh (const openmic_ble_status_t *status)
     * a microphone fault that does not exist. */
    const char *micl = !status->mic_tested ? "UNTESTED" : status->mic_l_ok ? "OK" : "FAIL";
    const char *micr = !status->mic_tested ? "UNTESTED" : status->mic_r_ok ? "OK" : "FAIL";
+   /* Three distinct states, because an empty IP alone cannot distinguish "the
+    * radio is off" from "the radio is up but has no address yet", and only the
+    * first one means the phone should send WIFI_ON. */
+   const char *wifi_state = !status->wifi_running ? "OFF" : ip[0] ? "ON" : "CONNECTING";
 
    char old_status[OPENMIC_BLE_STATUS_MAX];
    char old_ip[OPENMIC_BLE_IP_MAX];
@@ -448,9 +492,9 @@ openmic_ble_refresh (const openmic_ble_status_t *status)
 
    snprintf (status_value, sizeof (status_value),
              "{\"record\":\"%s\",\"sdcard\":\"%s\",\"wifi\":\"%s\",\"battery_mv\":%d,"
-             "\"mic_l\":\"%s\",\"mic_r\":\"%s\",\"charging\":%d,\"usb\":%d}",
+             "\"mic_l\":\"%s\",\"mic_r\":\"%s\",\"charging\":%d,\"usb\":%d,\"wifi_state\":\"%s\"}",
              record, sdcard, ip, battery, micl, micr,
-             status->charging ? 1 : 0, status->usb_power ? 1 : 0);
+             status->charging ? 1 : 0, status->usb_power ? 1 : 0, wifi_state);
    strncpy (wifi_ip_value, ip, sizeof (wifi_ip_value) - 1);
    wifi_ip_value[sizeof (wifi_ip_value) - 1] = 0;
 
@@ -574,5 +618,40 @@ openmic_ble_time_pending (uint32_t *utc_seconds)
    if (utc_seconds)
       *utc_seconds = time_set_value;
    time_set_requested = false;
+   return true;
+}
+
+bool
+openmic_ble_ap_on_requested (void)
+{
+   bool requested = ap_on_requested;
+   ap_on_requested = false;
+   return requested;
+}
+
+bool
+openmic_ble_ap_off_requested (void)
+{
+   bool requested = ap_off_requested;
+   ap_off_requested = false;
+   return requested;
+}
+
+bool
+openmic_ble_wifi_credentials (char *ssid, size_t ssid_len, char *pass, size_t pass_len)
+{
+   if (!wifi_credentials_pending)
+      return false;
+   if (ssid && ssid_len)
+   {
+      strncpy (ssid, pending_ssid, ssid_len - 1);
+      ssid[ssid_len - 1] = 0;
+   }
+   if (pass && pass_len)
+   {
+      strncpy (pass, pending_pass, pass_len - 1);
+      pass[pass_len - 1] = 0;
+   }
+   wifi_credentials_pending = false;
    return true;
 }

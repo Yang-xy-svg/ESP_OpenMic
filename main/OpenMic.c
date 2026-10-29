@@ -42,6 +42,12 @@ float voltage = NAN;
 #define	BAT_EMPTY	3100    // mV
 #define	BAT_FULL	4100    // mV
 
+/* Whether the radio is up. Mirrors the calls this file makes to
+ * revk_enable_wifi()/revk_disable_wifi(), and is reported to the phone so it
+ * can tell "WiFi off" from "WiFi still connecting". Recording turns the radio
+ * off temporarily without changing the saved preference in wifi.start. */
+static bool wifi_running;
+
 typedef int16_t audio_t;
 #define	audio_max	32767
 
@@ -1277,7 +1283,13 @@ mic_task (void *arg)
          micbytes = (micws.set && !gain ? 3 : 2);
          micsamples = micfreq * MICMS / 1000;
          if (wifirecord && !b.miconha)
+         {
+            /* Suspend the radio for the duration of the recording without
+             * touching wifi.start, so it can be restored afterwards only if
+             * the user actually wanted it on. */
             revk_disable_wifi ();
+            wifi_running = 0;
+         }
       } else if (mode == MIC_TEST)
       {                         // Test if mics work
          micfreq = 8000;
@@ -1497,8 +1509,14 @@ mic_task (void *arg)
          free (micaudio[i]);
       i2s_del_channel (mic_handle);
       revk_enable_upgrade ();
-      if (wifirecord && (!wifiusb || b.vbus))
+      if (wifirecord && wifistart && (!wifiusb || b.vbus))
+      {
+         /* Restore the radio only if the user wanted WiFi on to begin with;
+          * starting it here for someone who deliberately turned it off would
+          * undo their choice every time they finished a recording. */
          revk_enable_wifi ();
+         wifi_running = 1;
+      }
       ESP_LOGE (TAG, "Mic stopped");
    }
    led ('K', 0);
@@ -2011,6 +2029,14 @@ app_main ()
    revk_boot (&app_callback);
    revk_start ();
 
+   /* revk_start() always brings the WiFi stack up. The saved preference decides
+    * whether it stays up: the factory default is off, and the BLE WIFI_ON and
+    * WIFI_OFF commands keep this setting in step with what the user last asked
+    * for, which is what makes it survive a power cycle. */
+   wifi_running = wifistart ? 1 : 0;
+   if (!wifistart)
+      revk_disable_wifi ();
+
 #ifdef CONFIG_BT_NIMBLE_ENABLED
    openmic_ble_init ();
 #endif
@@ -2116,6 +2142,7 @@ app_main ()
          .mic_r_ok = b.micokr,
          .charging = b.charging,
          .usb_power = b.vbus,
+         .wifi_running = wifi_running,
       };
       openmic_ble_status_update (&ble_status);
       /* The phone is the best clock available: it is normally network synced,
@@ -2128,9 +2155,53 @@ app_main ()
             ESP_LOGE (TAG, "Time set from phone");
       }
       if (openmic_ble_wifi_on_requested ())
+      {
+         /* Remember the request so the radio comes back after the next power
+          * cycle or after a recording that suspends it. */
+         wifistart = 1;
+         jo_t j = jo_object_alloc ();
+         jo_bool (j, "wifi.start", 1);
+         revk_setting (j);
+         jo_free (&j);
+         wifi_running = 1;
          revk_enable_wifi ();
+      }
       if (openmic_ble_wifi_off_requested ())
+      {
+         wifistart = 0;
+         jo_t j = jo_object_alloc ();
+         jo_bool (j, "wifi.start", 0);
+         revk_setting (j);
+         jo_free (&j);
+         wifi_running = 0;
          revk_disable_wifi ();
+      }
+      if (openmic_ble_ap_on_requested ())
+      {
+         /* The automatic AP only starts when joining a network fails, which
+          * never happens while the radio is deliberately off. This gives the
+          * phone a way to ask for the configuration hotspot directly. */
+         ESP_LOGE (TAG, "AP requested over BLE");
+         revk_enable_ap ();
+      }
+      if (openmic_ble_ap_off_requested ())
+      {
+         ESP_LOGE (TAG, "AP off requested over BLE");
+         revk_disable_ap ();
+      }
+      {
+         char ssid[33];
+         char pass[64];
+         if (openmic_ble_wifi_credentials (ssid, sizeof (ssid), pass, sizeof (pass)))
+         {
+            jo_t j = jo_object_alloc ();
+            jo_string (j, "wifi.ssid", ssid);
+            jo_string (j, "wifi.pass", pass);
+            revk_setting (j);
+            jo_free (&j);
+            ESP_LOGE (TAG, "WiFi credentials set over BLE");
+         }
+      }
       if (openmic_ble_record_start_requested ())
       {
          /* Check card presence and mount separately: a card can be inserted

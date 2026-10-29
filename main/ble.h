@@ -2,6 +2,7 @@
 #define OPENMIC_BLE_H
 
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 
 typedef struct
@@ -21,6 +22,10 @@ typedef struct
     * full battery the cable is in but no charge current flows. */
    bool charging;
    bool usb_power;
+   /* Whether the radio is running at all. An empty IP on its own cannot tell
+    * "WiFi deliberately off" from "still connecting", and the phone needs to
+    * know which, because only the first one wants a WIFI_ON command. */
+   bool wifi_running;
 } openmic_ble_status_t;
 
 void openmic_ble_init (void);
@@ -29,6 +34,12 @@ bool openmic_ble_wifi_on_requested (void);
 bool openmic_ble_wifi_off_requested (void);
 bool openmic_ble_record_start_requested (void);
 bool openmic_ble_record_stop_requested (void);
+bool openmic_ble_ap_on_requested (void);
+bool openmic_ble_ap_off_requested (void);
+
+/* Fetches the WiFi credentials the phone sent, if any. The buffers are only
+ * written when the function returns true. */
+bool openmic_ble_wifi_credentials (char *ssid, size_t ssid_len, char *pass, size_t pass_len);
 
 /* Fetches a pending wall clock time (Unix seconds, UTC) written by the phone.
  * Returns false when nothing new has been set, so the caller can poll it every
