@@ -1,0 +1,20 @@
+﻿diff --git a/revk.c b/revk.c
+index df1f53f..c240cc6 100644
+--- a/revk.c
++++ b/revk.c
+@@ -1857,10 +1857,15 @@ ip_event_handler (void *arg, esp_event_base_t event_base, int32_t event_id, void
+             }
+          }
+          break;
++      /* IP_EVENT_NETIF_UP/DOWN were added to esp_netif after ESP-IDF 5.5 and do
++       * not exist here. Both handlers are empty no-ops, so guarding them keeps
++       * behaviour identical on this IDF while still compiling on newer ones. */
++#if defined(IP_EVENT_NETIF_UP) || defined(IP_EVENT_NETIF_DOWN)
+       case IP_EVENT_NETIF_UP:
+          break;
+       case IP_EVENT_NETIF_DOWN:
+          break;
++#endif
+       case IP_EVENT_ETH_LOST_IP:
+          break;
+       default:

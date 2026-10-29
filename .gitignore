@@ -52,3 +52,8 @@ fp-info-cache
 # PCB production leftovers
 PCB/*/production/backups
 PCB/home
+# 硬件设计沿用上游仓库，本仓库不包含（避免 LFS 大文件）
+PCB/
+
+# IDE
+.idea/
