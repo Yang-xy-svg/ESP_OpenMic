@@ -393,6 +393,36 @@ register_get_uri (const char *uri, esp_err_t (*handler) (httpd_req_t *r))
    register_uri (&uri_struct);
 }
 
+/* Send phones to the front page when they probe for connectivity.
+ *
+ * A phone that joins the setup hotspot asks for a known address and decides
+ * from the reply whether the network needs a sign-in page. Answering 404 tells
+ * it "nothing to do here", so the hotspot looks broken: the user joins it and
+ * no page is ever offered. A redirect is what makes the notification appear.
+ *
+ * Only the probe URLs are redirected; a genuinely missing file still gets a
+ * 404, so download errors stay honest. Android appends a UUID to the probe, so
+ * the match is on the prefix. */
+static esp_err_t
+web_not_found (httpd_req_t *req, httpd_err_code_t error)
+{
+   (void) error;
+   static const char *const probes[] = {
+      "/generate_204", "/gen_204", "/hotspot-detect", "/connecttest",
+      "/ncsi.txt", "/success.txt", "/library/test/success", "/redirect",
+   };
+   for (int i = 0; i < sizeof (probes) / sizeof (*probes); i++)
+      if (!strncmp (req->uri, probes[i], strlen (probes[i])))
+      {
+         httpd_resp_set_status (req, "302 Found");
+         httpd_resp_set_hdr (req, "Location", "/");
+         httpd_resp_set_hdr (req, "Cache-Control", "no-store");
+         return httpd_resp_send (req, NULL, 0);
+      }
+   httpd_resp_send_404 (req);
+   return ESP_OK;
+}
+
 
 // Recording file names are NNNN-YYYYMMDDTHHMMSS.WAV (or NNNN-.WAV), so allow only safe characters
 static int
@@ -2106,6 +2136,9 @@ app_main ()
 
       register_get_uri ("/files", web_files);
       register_get_uri ("/files/download", web_file_download);
+      /* Anything else lands here, which is where the connectivity probes are
+       * turned into a redirect so the phone offers the page. */
+      httpd_register_err_handler (webserver, HTTPD_404_NOT_FOUND, web_not_found);
 
    }
    revk_gpio_output (rgbpwr, 1);        // Power on LED
