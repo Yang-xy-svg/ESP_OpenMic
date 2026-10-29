@@ -46,6 +46,20 @@
 > git -C components/ESP32-RevK apply ../../patches/esp32-revk-idf55.patch
 > ```
 >
+> ### 构建前必须生成本地设置代码
+>
+> `main/settings.c` 与 `main/settings.h` 是由 `settings.def` 生成的，按上游约定被 `.gitignore` 排除，因此**新克隆的仓库里不存在**，必须先运行生成器：
+>
+> ```bash
+> cd components/ESP32-RevK
+> ./revk_settings.exe -c ../../main/settings.c -h ../../main/settings.h \
+>     ../../main/settings.def settings.def ../ESP32-IR/settings.def
+> ```
+>
+> 生成后再执行 `build_project.bat`。**改过任何 `settings.def` 都要重新生成**，否则新设置项在 C 代码里不存在（编译会报未声明）。
+>
+> 注意：生成的标识符会把点号去掉，例如设置 `wifi.start` 对应的变量是 `wifistart`；而在 `revk_setting()` 的 JSON 里仍用带点的原名。
+>
 > ### 已知未完成
 >
 > 边录边传、多段合并、低功耗待机、WiFi 凭据蓝牙下发等，详见 [`docs/现状.md`](docs/现状.md) 的任务矩阵。
