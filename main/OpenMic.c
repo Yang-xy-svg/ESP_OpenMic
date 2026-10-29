@@ -837,6 +837,15 @@ sd_task (void *arg)
                       t.tm_mday, t.tm_hour, t.tm_min, t.tm_sec);
          else
             asprintf (&filename, "%s/%04d-.WAV", sd_dir, fileno);
+         /* asprintf leaves the pointer untouched when it runs out of memory, so
+          * the name is checked before use: passing NULL to fopen is undefined
+          * and would take the whole device down over a failed allocation. */
+         if (!filename)
+         {
+            ESP_LOGE (TAG, "no memory for the recording name, retrying");
+            usleep (1000000);
+            continue;
+         }
          FILE *o = fopen (filename, "w+");
          if (!o)
             ESP_LOGE (TAG, "Failed to open file %s", filename);
@@ -877,14 +886,17 @@ sd_task (void *arg)
             sdfile = o;
             writetime = 0;
             writebytes = 0;
-            /* Publish the new segment: its number, start time and an empty
-             * byte count, so the phone's timer restarts with the file rather
-             * than continuing across a size-limit rollover. */
-            rec_seg = fileno;
+            /* Publish the new segment: its number, start time and an empty byte count, so
+             * the phone's timer restarts with the file rather than continuing
+             * across a size-limit rollover. rec_seg goes last, because it is what
+             * the reader treats as "there is a file": seeing it set while
+             * rec_since still held the previous segment's start would report a
+             * duration measured from the wrong moment. */
             rec_since = uptime ();
             rec_bytes = 0;
             const char *base = strrchr (filename, '/');
             snprintf (rec_name, sizeof (rec_name), "%s", base ? base + 1 : filename);
+            rec_seg = fileno;
          }
       }
       if (sdfile && (mic_mode != MIC_RECORD || writebytes >= filesize || writebytes >= filesync))

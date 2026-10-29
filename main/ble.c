@@ -413,9 +413,22 @@ openmic_ble_access (uint16_t conn_handle, uint16_t attr_handle,
           * the comma is the only separator, so it also covers "WIFI_SET:ssid,". */
          char *ssid = command_value + 9;
          char *comma = strchr (ssid, ',');
-         if (!comma || comma == ssid || strlen (ssid) > 32 || strlen (comma + 1) > 63)
+         /* Measure each field on its own before splitting the string: doing
+          * strlen(ssid) first counts the SSID, the comma and the password
+          * together, so a legal 12 character name with a 20 character password
+          * was rejected as too long. */
+         if (!comma || comma == ssid)
          {
-            ESP_LOGW (TAG, "WIFI_SET rejected: bad arguments");
+            ESP_LOGW (TAG, "WIFI_SET rejected: missing name or separator");
+            command_value[0] = 0;
+            return BLE_ATT_ERR_VALUE_NOT_ALLOWED;
+         }
+         size_t ssid_len = (size_t) (comma - ssid);
+         size_t pass_len = strlen (comma + 1);
+         if (ssid_len > 32 || pass_len > 63)
+         {
+            ESP_LOGW (TAG, "WIFI_SET rejected: name %u, password %u", (unsigned) ssid_len,
+                      (unsigned) pass_len);
             command_value[0] = 0;
             return BLE_ATT_ERR_VALUE_NOT_ALLOWED;
          }
