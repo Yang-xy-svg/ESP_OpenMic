@@ -47,6 +47,21 @@ void ble_store_config_init (void);
  * and 2 for the name header leave 22 bytes for the name itself. */
 #define OPENMIC_BLE_ADV_NAME_MAX  22
 
+/* How long the device advertises quickly before settling into the slow
+ * interval. Long enough to cover picking the phone up and opening the app,
+ * short enough that leaving it switched on does not cost the fast rate all day.
+ */
+#define OPENMIC_BLE_FAST_ADV_MS   (180000)
+/* A failed start is retried, because nothing else would bring advertising
+ * back: with no advertisement there is no connection, and the retry is only
+ * otherwise reached from the disconnect and advertise-complete events. */
+#define OPENMIC_BLE_RETRY_MS      (1000)
+#define OPENMIC_BLE_RETRY_MAX     (5)
+/* After the quick retries, keep trying at this interval instead of stopping:
+ * a device that has stopped advertising can only be recovered by power cycling
+ * it, which is worse than a slow retry that costs almost nothing. */
+#define OPENMIC_BLE_RETRY_SLOW_MS (60000)
+
 static const char TAG[] = "OpenMicBLE";
 
 static uint16_t status_handle;
@@ -55,6 +70,12 @@ static uint16_t command_handle;
 static uint16_t time_handle;
 static uint16_t connection = BLE_HS_CONN_HANDLE_NONE;
 static uint8_t own_addr_type;
+static esp_timer_handle_t adv_timer;
+static uint8_t adv_attempts;
+/* Which interval the current advertising instance uses, so a retry resumes the
+ * same phase instead of dropping a device that had already settled back to
+ * fast advertising. */
+static bool adv_slow;
 static volatile bool wifi_on_requested;
 static volatile bool wifi_off_requested;
 static volatile bool record_start_requested;
@@ -149,8 +170,21 @@ openmic_ble_device_name (char *out, size_t size)
       snprintf (out, size, "OpenMic");
 }
 
+static void openmic_ble_advertise (bool slow);
+
+/* Retry a failed advertising start. Runs in the timer task, so the host task is
+ * free; the start itself is safe from here, unlike a stop-and-restart, because
+ * nothing is advertising when this fires. */
 static void
-openmic_ble_advertise (void)
+openmic_ble_adv_retry (void *arg)
+{
+   if (connection != BLE_HS_CONN_HANDLE_NONE)
+      return;                   /* Connected meanwhile, nothing to advertise */
+   openmic_ble_advertise (adv_slow);
+}
+
+static void
+openmic_ble_advertise (bool slow)
 {
    struct ble_gap_adv_params adv_params = { 0 };
    struct ble_hs_adv_fields fields = { 0 };
@@ -174,6 +208,12 @@ openmic_ble_advertise (void)
 
    adv_params.conn_mode = BLE_GAP_CONN_MODE_UND;
    adv_params.disc_mode = BLE_GAP_DISC_MODE_GEN;
+   /* The interval is fixed for the life of one advertising instance, which is
+    * why the phase change is done by starting again rather than by adjusting
+    * these in place. Fast while someone is likely to be looking, slow once
+    * they are not. */
+   adv_params.itvl_min = slow ? BLE_GAP_ADV_ITVL_MS (1000) : BLE_GAP_ADV_ITVL_MS (30);
+   adv_params.itvl_max = slow ? BLE_GAP_ADV_ITVL_MS (1200) : BLE_GAP_ADV_ITVL_MS (60);
 
    int rc = ble_gap_adv_set_fields (&fields);
    if (rc)
@@ -182,12 +222,43 @@ openmic_ble_advertise (void)
       return;
    }
 
-   rc = ble_gap_adv_start (own_addr_type, NULL, BLE_HS_FOREVER,
+   /* A bounded duration is what moves the device to the slow interval: when it
+    * expires the stack reports ADV_COMPLETE, and the handler starts again slow.
+    * Doing it that way keeps every start and stop inside the host task, rather
+    * than stopping and restarting an advertisement from a timer callback while
+    * a connection may be arriving. */
+   rc = ble_gap_adv_start (own_addr_type, NULL,
+                           slow ? BLE_HS_FOREVER : OPENMIC_BLE_FAST_ADV_MS,
                            &adv_params, openmic_ble_gap_event, NULL);
+   if (rc == BLE_HS_EALREADY)
+      rc = 0;                   /* Already advertising is the wanted state */
    if (rc)
+   {
       ESP_LOGE (TAG, "advertise failed rc=%d", rc);
-   else
-      ESP_LOGI (TAG, "advertising name=%s service=0x%04X", name, OPENMIC_BLE_SVC_UUID);
+      /* Without advertising the device can never be found, and no later event
+       * will try again: with no advertisement there is no connection, and the
+       * start is only otherwise reached from the disconnect and
+       * advertise-complete events. So keep trying, backing off rather than
+       * giving up, because a device that has stopped advertising is a device
+       * the user has to power cycle. */
+      if (adv_attempts < 255)
+         adv_attempts++;
+      uint32_t delay = (adv_attempts <= OPENMIC_BLE_RETRY_MAX) ? OPENMIC_BLE_RETRY_MS
+         : OPENMIC_BLE_RETRY_SLOW_MS;
+      if (adv_attempts == OPENMIC_BLE_RETRY_MAX + 1)
+         ESP_LOGE (TAG, "advertise keeps failing, backing off to %lu ms", (unsigned long) delay);
+      ESP_LOGW (TAG, "advertise retry %d in %lu ms", adv_attempts, (unsigned long) delay);
+      if (adv_timer)
+      {
+         esp_timer_stop (adv_timer);
+         esp_timer_start_once (adv_timer, (uint64_t) delay * 1000);
+      }
+      return;
+   }
+   adv_attempts = 0;
+   adv_slow = slow;
+   ESP_LOGI (TAG, "advertising name=%s service=0x%04X interval=%s", name,
+             OPENMIC_BLE_SVC_UUID, slow ? "slow" : "fast");
 }
 
 static int
@@ -210,7 +281,9 @@ openmic_ble_gap_event (struct ble_gap_event *event, void *arg)
       wifi_ip_subscribed = false;
       notify_pending = false;
       ESP_LOGI (TAG, "disconnected rc=%d", event->disconnect.reason);
-      openmic_ble_advertise ();
+      /* Fast again: the phone rescans within a second or two of losing the
+       * link, so this is exactly when quick advertising helps. */
+      openmic_ble_advertise (false);
       return 0;
 
    case BLE_GAP_EVENT_ADV_COMPLETE:
@@ -220,8 +293,10 @@ openmic_ble_gap_event (struct ble_gap_event *event, void *arg)
        * tracks a single connection handle, so the second one would redirect
        * notifications away from the first. It also keeps the radio busy for no
        * reason, which costs power and WiFi airtime. */
+      /* Reaching here with nobody connected means the fast window ran out,
+       * not that a phone joined, so continue at the slow interval. */
       if (connection == BLE_HS_CONN_HANDLE_NONE)
-         openmic_ble_advertise ();
+         openmic_ble_advertise (true);
       return 0;
 
    case BLE_GAP_EVENT_MTU:
@@ -435,7 +510,7 @@ openmic_ble_sync (void)
       return;
    }
    ESP_LOGI (TAG, "BLE host synchronized addr_type=%d", own_addr_type);
-   openmic_ble_advertise ();
+   openmic_ble_advertise (false);
 }
 
 static void
@@ -572,6 +647,15 @@ openmic_ble_init (void)
    ESP_LOGI (TAG, "device name %s", name);
 
    strcpy (command_value, "");
+   /* The retry timer is created before the host task starts, so a start that
+    * fails during the first few milliseconds still has somewhere to go. */
+   const esp_timer_create_args_t timer_args = {
+      .callback = openmic_ble_adv_retry,
+      .name = "ble-adv-retry",
+   };
+   rc = esp_timer_create (&timer_args, &adv_timer);
+   if (rc)
+      ESP_LOGE (TAG, "advertise retry timer failed rc=%d", rc);
    nimble_port_freertos_init (openmic_ble_host_task);
 }
 
