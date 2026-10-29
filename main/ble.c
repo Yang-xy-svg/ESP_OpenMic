@@ -34,7 +34,9 @@ void ble_store_config_init (void);
  * today is about 140 bytes ("UNMOUNTED" plus a full IPv4 address plus both
  * booleans); the MTU is negotiated at 256, so a payload of this size is safe
  * to notify. */
-#define OPENMIC_BLE_STATUS_MAX    192
+/* Grown from 192 to fit the recording progress fields: the file name alone can
+ * be 24 characters, and the three numbers add roughly 70 more. */
+#define OPENMIC_BLE_STATUS_MAX    320
 #define OPENMIC_BLE_IP_MAX        24
 /* Large enough for "WIFI_SET:" plus a 32 byte SSID, a comma and a 63 byte
  * password, which is the longest command this service accepts. The negotiated
@@ -492,9 +494,12 @@ openmic_ble_refresh (const openmic_ble_status_t *status)
 
    snprintf (status_value, sizeof (status_value),
              "{\"record\":\"%s\",\"sdcard\":\"%s\",\"wifi\":\"%s\",\"battery_mv\":%d,"
-             "\"mic_l\":\"%s\",\"mic_r\":\"%s\",\"charging\":%d,\"usb\":%d,\"wifi_state\":\"%s\"}",
+             "\"mic_l\":\"%s\",\"mic_r\":\"%s\",\"charging\":%d,\"usb\":%d,\"wifi_state\":\"%s\","
+             "\"record_seg\":%lu,\"record_bytes\":%lu,\"record_sec\":%lu,\"record_file\":\"%s\"}",
              record, sdcard, ip, battery, micl, micr,
-             status->charging ? 1 : 0, status->usb_power ? 1 : 0, wifi_state);
+             status->charging ? 1 : 0, status->usb_power ? 1 : 0, wifi_state,
+             (unsigned long) status->record_seg, (unsigned long) status->record_bytes,
+             (unsigned long) status->record_seconds, status->record_file ? status->record_file : "");
    strncpy (wifi_ip_value, ip, sizeof (wifi_ip_value) - 1);
    wifi_ip_value[sizeof (wifi_ip_value) - 1] = 0;
 

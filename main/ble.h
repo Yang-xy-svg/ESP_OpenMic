@@ -26,6 +26,14 @@ typedef struct
     * "WiFi deliberately off" from "still connecting", and the phone needs to
     * know which, because only the first one wants a WIFI_ON command. */
    bool wifi_running;
+   /* Progress of the open recording, so the phone can show a timer and say
+    * which segment is being written instead of just "recording".
+    * record_seg is zero when no file is open, which is also what the phone
+    * sees between a size-limit rollover and the next file. */
+   uint32_t record_seg;
+   uint32_t record_bytes;
+   uint32_t record_seconds;
+   const char *record_file;
 } openmic_ble_status_t;
 
 void openmic_ble_init (void);

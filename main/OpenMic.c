@@ -48,6 +48,18 @@ float voltage = NAN;
  * off temporarily without changing the saved preference in wifi.start. */
 static bool wifi_running;
 
+/* Recording progress, published to the phone.
+ *
+ * The file name, segment number and byte count all live in sd_task(), which
+ * cannot be asked directly, so they are mirrored here and read when the status
+ * document is built. Without them the phone can only say "recording" and has no
+ * way to show how long or which segment, and a segment that rolls over on the
+ * size limit would look like the recording had restarted. */
+static volatile uint32_t rec_seg;       /* Segment number of the open file */
+static volatile uint32_t rec_bytes;     /* Data bytes written to it so far */
+static volatile uint32_t rec_since;     /* uptime() when it opened */
+static char rec_name[64];               /* Base name, for display */
+
 typedef int16_t audio_t;
 #define	audio_max	32767
 
@@ -865,6 +877,14 @@ sd_task (void *arg)
             sdfile = o;
             writetime = 0;
             writebytes = 0;
+            /* Publish the new segment: its number, start time and an empty
+             * byte count, so the phone's timer restarts with the file rather
+             * than continuing across a size-limit rollover. */
+            rec_seg = fileno;
+            rec_since = uptime ();
+            rec_bytes = 0;
+            const char *base = strrchr (filename, '/');
+            snprintf (rec_name, sizeof (rec_name), "%s", base ? base + 1 : filename);
          }
       }
       if (sdfile && (mic_mode != MIC_RECORD || writebytes >= filesize || writebytes >= filesync))
@@ -892,6 +912,11 @@ sd_task (void *arg)
                ESP_LOGE (TAG, "Recording closed %s at %lu", filename, writebytes);
                fclose (sdfile);
                sdfile = NULL;
+               /* Nothing is open any more: report zero so the phone stops
+                * showing a timer between segments. */
+               rec_seg = 0;
+               rec_bytes = 0;
+               *rec_name = 0;
                if (writetime)
                {
                   ESP_LOGE (TAG, "SD access %dbit: %lu bytes %llums (%llukB/sec) %s", slot.width, writebytes,
@@ -929,6 +954,7 @@ sd_task (void *arg)
             fwrite (micaudio[sdout], micsamples * micchannels * micbytes, 1, sdfile);
             writetime += esp_timer_get_time () - a;
             writebytes += micsamples * micchannels * micbytes;
+            rec_bytes = writebytes;
             sdout = (sdout + 1) % MICQUEUE;
          }
       }
@@ -2143,6 +2169,13 @@ app_main ()
          .charging = b.charging,
          .usb_power = b.vbus,
          .wifi_running = wifi_running,
+         /* Elapsed time is derived from uptime rather than tracked with a
+          * counter, so it stays right across clock changes and does not need a
+          * timer of its own. A segment number of zero means no file is open. */
+         .record_seg = rec_seg,
+         .record_bytes = rec_bytes,
+         .record_seconds = (rec_seg && rec_since) ? (uptime () - rec_since) : 0,
+         .record_file = rec_name,
       };
       openmic_ble_status_update (&ble_status);
       /* The phone is the best clock available: it is normally network synced,
