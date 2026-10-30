@@ -2128,7 +2128,17 @@ app_main ()
       b.sharedi2s = 1;
    httpd_config_t config = HTTPD_DEFAULT_CONFIG ();     // When updating the code below, make sure this is enough
    config.max_uri_handlers = 4 + revk_num_web_handlers ();
-   if (!httpd_start (&webserver, &config))
+   /* Without LRU purge a stale connection blocks every new request, and the page
+    * then times out while ping still answers - the symptom of a hotspot that
+    * looks dead. The socket count is left at its default on purpose: lwIP has
+    * ten sockets in total and the server needs one more for listening, so asking
+    * for more than the default makes httpd_start fail and leaves no server at
+    * all, which looks exactly like the problem this was meant to fix. */
+   config.lru_purge_enable = true;
+   esp_err_t web_err = httpd_start (&webserver, &config);
+   if (web_err)
+      ESP_LOGE (TAG, "web server failed: %s", esp_err_to_name (web_err));
+   else
    {
       revk_web_settings_add (webserver);
       register_get_uri ("/", web_root);
