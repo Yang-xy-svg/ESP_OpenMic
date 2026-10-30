@@ -30,7 +30,7 @@ bit	sd.delete	1	.live	// Auto delete old files if space needed for new file
 u32	auto.off	0	.unit="s",.live	// Auto power off if idle
 bit	auto.usb					// Auto off only if USB disconnected
 
-bit	wifi.start	0			// Connect WiFi at boot, and remember it across the BLE on/off commands
+bit	wifi.start	0	.live		// Connect WiFi at boot, and remember it across the BLE on/off commands
 
 gpio	button		"-3↓"		// Button
 gpio	chg		-1		// Charging status

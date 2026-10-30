@@ -2293,6 +2293,14 @@ app_main ()
          char pass[64];
          if (openmic_ble_wifi_credentials (ssid, sizeof (ssid), pass, sizeof (pass)))
          {
+            /* Refuse an empty name. Writing one erases the stored network and
+             * leaves the recorder with nothing to join, which then looks
+             * exactly like a broken radio. */
+            if (!*ssid)
+            {
+               ESP_LOGE (TAG, "WiFi credentials refused: empty SSID");
+               return;
+            }
             jo_t j = jo_object_alloc ();
             jo_object (j, "wifi");
             jo_string (j, "ssid", ssid);
