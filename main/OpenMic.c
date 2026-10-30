@@ -2318,9 +2318,21 @@ app_main ()
             jo_string (j, "ssid", ssid);
             jo_string (j, "pass", pass);
             jo_close (j);
-            revk_setting (j);
+            const char *serr = revk_setting (j);
             jo_free (&j);
-            ESP_LOGE (TAG, "WiFi credentials set over BLE (%s)", ssid);
+            ESP_LOGE (TAG, "WiFi credentials over BLE (%s) -> %s, wifissid [%s]", ssid,
+                      !serr ? "no change" : (*serr ? serr : "stored"),
+                      wifissid ? wifissid : "NULL");
+            /* Whatever the setting layer did with the running copy, make the
+             * globals that wifi_sta_config() reads match what was asked for.
+             * Without this the radio kept coming up on the previous network
+             * while the new one sat in NVS unread. */
+            free (wifissid);
+            wifissid = strdup (ssid);
+            free (wifipass);
+            wifipass = strdup (pass);
+            ESP_LOGE (TAG, "credentials forced into ram, wifissid [%s]",
+                      wifissid ? wifissid : "NULL");
             /* Saving only stores the network. Bringing the radio down and up
              * here was tried and left the driver unable to find any AP: the
              * station started, the name was right, and the scan stayed empty.
