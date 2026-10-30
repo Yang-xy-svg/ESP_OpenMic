@@ -2308,7 +2308,16 @@ app_main ()
             jo_close (j);
             revk_setting (j);
             jo_free (&j);
-            ESP_LOGE (TAG, "WiFi credentials set over BLE");
+            ESP_LOGE (TAG, "WiFi credentials set over BLE (%s)", ssid);
+            /* These settings are live, so nothing restarts and nothing
+             * re-associates on its own: drop the old association so the next
+             * connect uses the name that was just stored. */
+            if (wifistart)
+            {
+               revk_disable_wifi ();
+               vTaskDelay (pdMS_TO_TICKS (200));
+               revk_enable_wifi ();
+            }
          }
       }
       if (openmic_ble_record_start_requested ())
