@@ -2254,9 +2254,9 @@ app_main ()
           * used to come up off after every reboot. */
          wifistart = 1;
          jo_t j = jo_object_alloc ();
-         jo_object (j, "wifi");
-         jo_bool (j, "start", 1);
-         jo_close (j);
+         jo_bool (j, "wifistart", 1);
+
+
          revk_setting (j);
          jo_free (&j);
          if (!wifi_running)
@@ -2278,9 +2278,9 @@ app_main ()
       {
          wifistart = 0;
          jo_t j = jo_object_alloc ();
-         jo_object (j, "wifi");
-         jo_bool (j, "start", 0);
-         jo_close (j);
+         jo_bool (j, "wifistart", 0);
+
+
          revk_setting (j);
          jo_free (&j);
          wifi_running = 0;
@@ -2314,10 +2314,10 @@ app_main ()
                return;
             }
             jo_t j = jo_object_alloc ();
-            jo_object (j, "wifi");
-            jo_string (j, "ssid", ssid);
-            jo_string (j, "pass", pass);
-            jo_close (j);
+            jo_string (j, "wifissid", ssid);
+            jo_string (j, "wifipass", pass);
+
+
             const char *serr = revk_setting (j);
             jo_free (&j);
             ESP_LOGE (TAG, "WiFi credentials over BLE (%s) -> %s, wifissid [%s]", ssid,
