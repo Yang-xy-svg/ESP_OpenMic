@@ -155,7 +155,11 @@ static const struct ble_gatt_svc_def openmic_ble_svcs[] = {
 
 /* RevK defaults the hostname to the raw 12 hex digit chip id, which is not
  * something a user can recognise in a phone's Bluetooth list, so give such
- * names an OpenMic prefix. Custom hostnames are advertised unchanged. */
+ * names a 录音豆 prefix. Custom hostnames are advertised unchanged.
+ *
+ * The suffix is the last four hex digits of the chip id, which is what tells
+ * two recorders apart in a scan list. Keep it: the app matches on the prefix
+ * but the user picks by the suffix. */
 static void
 openmic_ble_device_name (char *out, size_t size)
 {
@@ -163,11 +167,11 @@ openmic_ble_device_name (char *out, size_t size)
    size_t length = strlen (host);
 
    if (length >= 8 && strspn (host, "0123456789abcdefABCDEF") == length)
-      snprintf (out, size, "OpenMic-%s", host + length - 4);
+      snprintf (out, size, "录音豆-%s", host + length - 4);
    else if (length)
       snprintf (out, size, "%s", host);
    else
-      snprintf (out, size, "OpenMic");
+      snprintf (out, size, "录音豆");
 }
 
 static void openmic_ble_advertise (bool slow);
