@@ -2259,8 +2259,20 @@ app_main ()
          jo_close (j);
          revk_setting (j);
          jo_free (&j);
-         wifi_running = 1;
-         revk_enable_wifi ();
+         if (!wifi_running)
+         {
+            /* Radio was off: revk_enable_wifi() is what brings the driver up,
+             * and it uses whatever network is stored by now. */
+            wifi_running = 1;
+            revk_enable_wifi ();
+         } else
+         {
+            /* Already up: a disable and enable here leaves the driver unable to
+             * find any AP, so just drop the association and let it reconnect
+             * with the stored configuration. */
+            esp_wifi_disconnect ();
+            esp_wifi_connect ();
+         }
       }
       if (openmic_ble_wifi_off_requested ())
       {
@@ -2309,15 +2321,10 @@ app_main ()
             revk_setting (j);
             jo_free (&j);
             ESP_LOGE (TAG, "WiFi credentials set over BLE (%s)", ssid);
-            /* These settings are live, so nothing restarts and nothing
-             * re-associates on its own: drop the old association so the next
-             * connect uses the name that was just stored. */
-            if (wifistart)
-            {
-               revk_disable_wifi ();
-               vTaskDelay (pdMS_TO_TICKS (200));
-               revk_enable_wifi ();
-            }
+            /* Saving only stores the network. Bringing the radio down and up
+             * here was tried and left the driver unable to find any AP: the
+             * station started, the name was right, and the scan stayed empty.
+             * The next WIFI_ON applies it. */
          }
       }
       if (openmic_ble_record_start_requested ())
