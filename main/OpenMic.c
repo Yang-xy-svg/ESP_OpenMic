@@ -2140,6 +2140,8 @@ app_main ()
       ESP_LOGE (TAG, "web server failed: %s", esp_err_to_name (web_err));
    else
    {
+      ESP_LOGI (TAG, "web server listening on port %d, %d uri slots", config.server_port,
+                config.max_uri_handlers);
       revk_web_settings_add (webserver);
       register_get_uri ("/", web_root);
       register_post_uri ("/", web_root);
@@ -2245,10 +2247,16 @@ app_main ()
       if (openmic_ble_wifi_on_requested ())
       {
          /* Remember the request so the radio comes back after the next power
-          * cycle or after a recording that suspends it. */
+          * cycle or after a recording that suspends it. The setting is written
+          * as a nested object on purpose: its stored name is "wifistart" with
+          * the dot after "wifi", so a flat "wifi.start" key does not match and
+          * revk_setting() silently returns "Not found" - which is why the radio
+          * used to come up off after every reboot. */
          wifistart = 1;
          jo_t j = jo_object_alloc ();
-         jo_bool (j, "wifi.start", 1);
+         jo_object (j, "wifi");
+         jo_bool (j, "start", 1);
+         jo_close (j);
          revk_setting (j);
          jo_free (&j);
          wifi_running = 1;
@@ -2258,7 +2266,9 @@ app_main ()
       {
          wifistart = 0;
          jo_t j = jo_object_alloc ();
-         jo_bool (j, "wifi.start", 0);
+         jo_object (j, "wifi");
+         jo_bool (j, "start", 0);
+         jo_close (j);
          revk_setting (j);
          jo_free (&j);
          wifi_running = 0;
@@ -2284,8 +2294,10 @@ app_main ()
          if (openmic_ble_wifi_credentials (ssid, sizeof (ssid), pass, sizeof (pass)))
          {
             jo_t j = jo_object_alloc ();
-            jo_string (j, "wifi.ssid", ssid);
-            jo_string (j, "wifi.pass", pass);
+            jo_object (j, "wifi");
+            jo_string (j, "ssid", ssid);
+            jo_string (j, "pass", pass);
+            jo_close (j);
             revk_setting (j);
             jo_free (&j);
             ESP_LOGE (TAG, "WiFi credentials set over BLE");
