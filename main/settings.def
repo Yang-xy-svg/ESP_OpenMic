@@ -10,12 +10,12 @@ u32	mic.rate	44100 .unit="Hz",.live	// Microphone Input rate (when not SIP)
 u8	mic.gain	8	.live		// Microphone Multiply input (set 0 for 24 bit raw)
 bit	mic.stereo	1	.live		// Microphone Stereo
 bit	mic.right	0	.live		// Microphone use right channel
-bit	mic.beep	1	.live		// Add sync beep and red LED on start of recording
+bit	mic.beep	1	.live		// Add sync beep on start of recording
 bit	mic.start	0	.live		// Record on power connect then stop on disconnect (can lead to dummy files if sdusb set)
 
 gpio	sd.dat2		12		// MicroSD DAT2
 gpio	sd.dat3		13 .old="sdss"	// MicroSD DAT3
-gpio	sd.cmd		14 .old="sdmosi"	// MicroSD CMD
+gpio	sd.cmd		40 .old="sdmosi"	// MicroSD CMD
 gpio	sd.clk		15 .old="sdsck"	// MicroSD CLK
 gpio	sd.dat0		16 .old="sdmiso"	// MicroSD DAT0
 gpio	sd.dat1		17		// MicroSD DAT1
@@ -33,16 +33,16 @@ bit	auto.usb					// Auto off only if USB disconnected
 bit	wifi.start	0	.live		// Connect WiFi at boot, and remember it across the BLE on/off commands
 
 gpio	button		"-3↓"		// Button
-gpio	chg		-1		// Charging status
+gpio	chg		-48		// Charging status
 gpio	vbus		8		// USB power status
 gpio	adc		10		// ADC
 gpio	adce				// ADC enabled
 gpio	ir.gpio				// IR receiver
 
-u8	rgb.leds	10	.fix	// Number of LEDs for main status
-gpio	rgb.status	"35 4"	.array=2	// main status strip
-gpio	rgb.sd		35			// SD card status
-gpio	rgb.lr		35	.old="rgbled"	// Left/Right status
+u8	rgb.leds	0	.fix	// Number of LEDs for main status
+gpio	rgb.status		.array=2	// main status strip
+gpio	rgb.sd					// SD card status
+gpio	rgb.lr			.old="rgbled"	// Left/Right status
 gpio	rgb.pwr					// LED power control
 bit	rgb.dim		1	.live		// Dim record LEDs while recording
 

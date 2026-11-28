@@ -10,7 +10,8 @@ set MSYS=
 set MINGW_PREFIX=
 set CHERE_INVOKING=
 
-if not defined IDF_EXPORT set "IDF_EXPORT=E:\ESP32\v5.5.4\ESP-IDF\Espressif\frameworks\esp-idf-v5.5.4\export.bat"
+if not defined IDF_EXPORT if defined IDF_PATH set "IDF_EXPORT=%IDF_PATH%\export.bat"
+if not defined IDF_EXPORT set "IDF_EXPORT=C:\esp\v5.5.4\esp-idf\export.bat"
 if not exist "%IDF_EXPORT%" (
     echo ESP-IDF export script not found:
     echo   %IDF_EXPORT%
@@ -18,6 +19,9 @@ if not exist "%IDF_EXPORT%" (
     exit /b 1
 )
 
+if /i "%IDF_EXPORT%"=="C:\esp\v5.5.4\esp-idf\export.bat" if not defined IDF_PYTHON_ENV_PATH set "IDF_PYTHON_ENV_PATH=C:\Espressif\tools\python\v5.5.4\venv"
+if defined IDF_PYTHON_ENV_PATH set "PATH=%IDF_PYTHON_ENV_PATH%\Scripts;%PATH%"
 call "%IDF_EXPORT%"
+if errorlevel 1 exit /b 1
 cd /d "%~dp0"
-idf.py build
+python "%IDF_PATH%\tools\idf.py" build

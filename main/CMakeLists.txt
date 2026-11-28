@@ -1,5 +1,5 @@
-set (COMPONENT_SRCS "OpenMic.c" "ble.c" "fft.c" "settings.c")
-set (COMPONENT_REQUIRES "ESP32-RevK" "ESP32-SIP" "ESP32-IR" "fatfs" "driver" "esp_driver_sdmmc" "esp_adc" "tinyusb" "sdmmc" "bt")
+set (COMPONENT_SRCS "OpenMic.c" "ble.c" "fft.c" "recorder_ap.c" "settings.c")
+set (COMPONENT_REQUIRES "ESP32-RevK" "ESP32-SIP" "ESP32-IR" "fatfs" "driver" "esp_driver_sdmmc" "esp_adc" "tinyusb" "sdmmc" "bt" "esp_wifi" "esp_http_server" "esp_netif" "esp_event")
 
 
 if("$ENV{SUFFIX}" MATCHES ".*-MT.*")

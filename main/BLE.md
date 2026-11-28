@@ -1,33 +1,34 @@
-# OpenMic BLE standby protocol
+# Recorder 蓝牙协议
 
-BLE is used as a low power standby channel only. Recordings are still listed and
-downloaded over WiFi HTTP.
+手机连接 FFF0 服务。FFF1 提供录音状态、TF 卡、电池电压、充电、USB 供电、左右麦自检和录音段进度。FFF3 支持 REC_ON、REC_OFF、TIME:<Unix秒> 及下方的首板诊断命令。FFF4 保留校时接口。侧键与手机操作同一录音状态。
 
-## Service
+## 空闲文件同步
 
-Custom 16-bit UUIDs:
+FFF5 支持带响应的写和读。每轮先写 5 字节请求，再读取该请求的应答。首字节为操作码，后 4 字节是无符号小端整数。
 
-| UUID | Attribute | Access | Meaning |
-|------|-----------|--------|---------|
-| `FFF0` | Service | - | OpenMic standby service |
-| `FFF1` | Status | read + notify | JSON status string |
-| `FFF2` | WiFi IP | read + notify | IPv4 address, empty when offline |
-| `FFF3` | Command | read + write | `WIFI_ON` / `WIFI_OFF` |
+|操作|参数|成功应答|
+|---|---|---|
+|1 选择文件|从 0 开始的目录序号|0、4 字节小端文件长度、文件名|
+|2 读取文件|当前所选文件的字节偏移|0、WAV 原始数据|
 
-Android represents these as
-`0000fff0-0000-1000-8000-00805f9b34fb` and so on.
+应答首字节 1 表示目录结束，2 表示录音中或存储不可用，3 表示读取失败，4 表示该条目大小无效，应跳过。数据块大小受协商 MTU 限制。重新连接后须重新选择文件。设备保留卡上原件。手机按设备、文件名和长度管理临时文件，断开后可续传，校验长度及 RIFF/WAVE 标识后才列入播放列表。固件使用 RevK 的板级初始化，跳过会启动网络和 OTA 的 revk_start()。
 
-Status JSON:
+## 四层 Recorder 首板测试
 
-```json
-{"record":"OFF","sdcard":"MOUNTED","wifi":"192.168.1.50","battery_mv":4100}
-```
+烧录适配版后插入一张有可用空间的 FAT 测试卡，停止录音，保持设备开机。使用数据线接电脑，关闭占用 COM 口的串口监视器。双麦自检发生在开机时，可在开机时对两处声孔播放人声。测试卡挂载失败时固件不再自动格式化。
 
-- `record`: `ON` or `OFF`
-- `sdcard`: `NONE`, `MOUNTED` or `UNMOUNTED`
-- `wifi`: IPv4 address, empty while the link is down
-- `battery_mv`: battery voltage in millivolts
+电脑有蓝牙时，安装 Python 依赖并运行（替换设备地址和 COM 号）：
 
-The phone writes `WIFI_ON` before transferring. The main OpenMic loop applies
-the request and, once an IP address appears, notifies the phone which then
-switches to `http://<ip>/files`.
+    python -m pip install bleak pyserial
+    python tools/recorder_board_test.py AA:BB:CC:DD:EE:FF --port COM5
+
+也可用手机 GATT 工具在 FFF0 服务的 FFF3 上写入 ASCII，然后读取同一特征。仅连接一个测试客户端，避免其他命令改写应答。
+
+| 写入 | 读回应答与判定 |
+|---|---|
+| SD_TEST，再定期写 SD_RESULT | PENDING 表示已排队。SD:PASS 表示独占新建 OMTEST.TMP、写入 4096 字节、同步、关闭重开、逐字节比对并删除成功。NO_CARD、UNMOUNTED、BUSY、FILE_EXISTS 等按提示处理。掉电后可能留下测试文件；遇到同名文件会跳过。 |
+| MIC_LEVEL | MIC:左RMS,右RMS 为本次开机双麦测试的采样值，各大于 300 符合原固件阈值；NO_SAMPLE 表示尚无完整样本。复测要重新开机。另做实际双声道录音，分别靠近两个声孔发声以确认左右映射。 |
+| ECHO:任意短文本 | 原文回读。脚本默认用 32 个随机数据包验证手机或电脑到设备、再回到客户端的数据一致性。耗时包含 GATT 写入和读取，不代表录音文件上传速度。 |
+| USB:1234abcd | 使用自选的 8 位十六进制数。USB:HOST 表示检测到 USB Serial/JTAG 主机；串口应收到 OPENMIC_USB 和同一串数字。将插头翻面重复测试。未指定 COM 口时脚本会标出串口接收跳过。 |
+
+TF 测试只覆盖短时文件读写。长时间录音、持续吞吐、USB 大容量存储及蓝牙整文件传输需分别验证。
