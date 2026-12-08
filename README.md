@@ -10,7 +10,7 @@
 > |---|---|
 > | 固件分支 | `esp32`（本分支） |
 > | Android 客户端 | 同仓库 `android` 分支 |
-> | 当前验证版本 | `b5b0d9a`（2026-10-30） |
+> | 当前验证版本 | `9891053`（2026-10-28） |
 > | 构建 | `build_project.bat`，需 ESP-IDF v5.5.4 |
 >
 > 文档：
@@ -29,29 +29,25 @@
 > | BLE 服务 | 新增 `FFF0` 服务：`FFF1` 状态 JSON（通知）、`FFF2` WiFi IP、`FFF3` 命令、`FFF4` 时间 |
 > | BLE 录音控制 | `REC_ON` / `REC_OFF`，与按键平级；录音期间关闭 WiFi |
 > | BLE 校时 | `TIME:<Unix 秒>` 走命令通道（**不用** `FFF4`，因为 Android 会缓存 GATT 表） |
-> | BLE WiFi 开关 | `WIFI_ON` / `WIFI_OFF`，从蓝牙控制射频，**不重启设备** |
-> | BLE WiFi 凭据 | `WIFI_SET:<ssid>,<pass>`，存进 NVS 并立即重新关联 |
-> | BLE 配置热点 | `AP_ON` / `AP_OFF`（页面当前不可用，见 `docs/问题.md` 第 39 项） |
 > | 充电状态上报 | 状态 JSON 增加 `charging` / `usb` |
 > | 时区 | `CONFIG_REVK_TZ` 改为 `CST-8`。上游默认是英国时区，实测文件名差整 8 小时 |
 > | NTP | 改为 `ntp.aliyun.com`，`pool.ntp.org` 国内常不可达 |
 > | MQTT | 主机清空，不再尝试连接（无凭据、无发布代码） |
-> | 名称 | BLE 广播名改为 `录音豆-XXXX`（APP 端同时兼容旧名 `OpenMic-XXXX`） |
 > | 麦克风自检 | 阈值 500 → 300。原阈值落在正常工作区间内，安静环境会误报 |
 > | 电量采样 | 8 次平均 + 1 Hz EMA，消除 4000/4200 mV 反复跳变 |
 > | BLE 广播 | 仅在无人连接时广播，避免第二台手机连入后劫持通知 |
 >
 > ### 构建前必须应用的子模块补丁
 >
-> `components/ESP32-RevK` 有本地改动，见 [`patches/esp32-revk-idf55.patch`](patches/esp32-revk-idf55.patch)：
+> `components/ESP32-RevK` 的本地改动见 [`patches/esp32-revk-idf55.patch`](patches/esp32-revk-idf55.patch)：
 >
 > | 改动 | 原因 |
 > |---|---|
 > | `IP_EVENT_NETIF_UP/DOWN` 加条件编译保护 | ESP-IDF 5.5 没有这两个事件，不保护会编译失败 |
 > | 新增 `revk_ap_start()` / `revk_ap_stop()` | 原有的 `revk_enable_ap()` 只清一个标志，且要求射频已经启动；WiFi 默认关闭时它完全不生效 |
-> | `wifi.ssid` / `wifi.pass` 标记 `.live` | 否则改这两项会触发 `revk_restart()`，手机蓝牙必断 |
->
-> **不打补丁编译出来的固件没有 WiFi 开关功能。**
+> | `wifi.ssid` / `wifi.pass` 标记 `.live` | 蓝牙保存凭据时直接更新内存和 NVS，不安排重启 |
+> | 修正 `revk.h` 引用生成设置头文件的相对路径 | 全新构建可找到项目的 `main/settings.h` |
+> | 组件依赖路径使用项目根目录 | 独立构建目录下也能找到 mDNS 等托管组件 |
 >
 > ```bash
 > git submodule update --init --recursive
@@ -70,83 +66,11 @@
 >
 > 生成后再执行 `build_project.bat`。**改过任何 `settings.def` 都要重新生成**，否则新设置项在 C 代码里不存在（编译会报未声明）。
 >
-> 注意：生成的标识符会把点号去掉，例如设置 `wifi.start` 对应的变量是 `wifistart`。
->
-> **写设置时必须用扁平 C 名，不要用带点的名字、也不要用嵌套对象。** 这是实测出来的坑：
->
-> ```c
-> // 对：一个 key 只影响一个设置
-> jo_bool (j, "wifistart", 1);
-> jo_string (j, "wifissid", ssid);
->
-> // 错：嵌套对象会把没提到的兄弟项恢复成默认值
-> jo_object (j, "wifi");
-> jo_bool (j, "start", 1);   // 这一步会把 wifi.ssid / wifi.pass 重置为
-> jo_close (j);              // CONFIG_REVK_WIFISSID / WIFIPASS 的编译默认值
-> ```
->
-> 扁平名之所以能匹配，是因为顶层查找走 `strcmp (s->name, tag)`，而 `wifissid` 正好是表里的名字。
-> 详见 [`docs/问题.md`](docs/问题.md) 第 45 项。
+> 注意：更新单个设置时，`revk_setting()` 的 JSON 使用去掉点号的名字，例如 `{"wifistart":true}`、`{"wifissid":"name","wifipass":"pass"}`。`"wifi.start"` 这样的平面键不被识别。嵌套的 `{"wifi":{...}}` 表示替换整个组，会把省略的成员恢复默认，不能用于蓝牙局部更新。
 >
 > ### 已知未完成
 >
-> 边录边传、多段合并、低功耗待机、多设备支持等，详见 [`docs/现状.md`](docs/现状.md) 的任务矩阵。
->
-> WiFi 凭据蓝牙下发、连接/断开控制、文件传输均已打通并实机验证。
->
-> ### 从零构建（完整步骤）
->
-> ```bash
-> git clone https://github.com/12567g/Mic.git
-> cd Mic
-> git checkout esp32
-> git submodule update --init --recursive
-> git -C components/ESP32-RevK apply ../../patches/esp32-revk-idf55.patch
-> cd components/ESP32-RevK
-> ./revk_settings.exe -c ../../main/settings.c -h ../../main/settings.h \
->     ../../main/settings.def settings.def ../ESP32-IR/settings.def
-> cd ../..
-> build_project.bat
-> ```
->
-> 若 ESP-IDF 不在默认位置，先设置环境变量：
->
-> ```bat
-> set IDF_EXPORT=D:\your\esp-idf\export.bat
-> ```
->
-> ### 常见故障
->
-> | 现象 | 检查 |
-> |---|---|
-> | 编译报"未声明 `wifistart`"等 | 忘了跑 `revk_settings.exe` 生成 `settings.c` |
-> | 编译通过但新设置项不生效 | 同上：`settings.c` 是旧文件，必须重新生成 |
-> | 改了 `settings.def` 没效果 | 同上，构建**不会**自动重新生成 |
-> | 手机搜不到设备 | 补丁没打，或固件名与 APP 匹配的前缀不一致 |
-> | 开热点后网页打不开 | 已知问题，见 `docs/问题.md` 第 39 项 |
-> | 改 WiFi 设置后板子重启 | 补丁没打（缺 `.live` 标记） |
->
-> ### 串口监视器
->
-> ```bash
-> idf.py -p COM15 monitor
-> ```
->
-> 退出用 `Ctrl + ]`。**打开监视器会复位板子**，前 10~20 秒出现的
-> `Link disabled`、`WIFi Close` 是启动过程，不是故障。
->
-> 判断 WiFi 是否真的连上，看两处：串口 `Link down 0`，以及 APP 状态行里的 IP。
->
-> ### Android 客户端
->
-> 见同仓库 `android` 分支，用 Android Studio 或命令行构建：
->
-> ```bash
-> git clone https://github.com/12567g/Mic.git
-> cd Mic
-> git checkout android
-> ./gradlew assembleDebug
-> ```
+> 边录边传、多段合并、低功耗待机、WiFi 凭据蓝牙下发等，详见 [`docs/现状.md`](docs/现状.md) 的任务矩阵。
 >
 > ---
 >

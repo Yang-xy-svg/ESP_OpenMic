@@ -1,8 +1,41 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 0c9acaa..162b0af 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -13,15 +13,15 @@ if(EXISTS $ENV{IDF_PATH}/components/esp8266)
+ 	set(RECS nvs_flash app_update esp_http_client esp-tls esp_http_server esp8266 spi_flash)
+ endif()
+ 
+-if(EXISTS "../managed_components/espressif__mdns")
+-	list(APPEND RECS mdns)
++if(EXISTS "${PROJECT_DIR}/managed_components/espressif__mdns")
++	list(APPEND RECS espressif__mdns)
+ endif()
+ 
+-if(EXISTS "../managed_components/espressif__led_strip")
++if(EXISTS "${PROJECT_DIR}/managed_components/espressif__led_strip")
+ 	list(APPEND RECS led_strip)
+ endif()
+ 
+-if(EXISTS "../managed_components/espressif__ksz8851snl")
++if(EXISTS "${PROJECT_DIR}/managed_components/espressif__ksz8851snl")
+ 	list(APPEND RECS espressif__ksz8851snl esp_eth esp_driver_ledc)
+ endif()
+ 
 diff --git a/include/revk.h b/include/revk.h
-index 2b00c5f..d108606 100644
+index 2b00c5f..d7132c0 100644
 --- a/include/revk.h
 +++ b/include/revk.h
-@@ -315,6 +315,12 @@ void revk_enable_wifi (void);
+@@ -42,7 +42,7 @@
+ #include "driver/spi_master.h"
+ 
+ #ifndef  CONFIG_REVK_OLD_SETTINGS
+-#include "../../main/settings.h"
++#include "../../../main/settings.h"
+ #endif
+ 
+ #ifdef  CONFIG_REVK_LED_STRIP
+@@ -315,6 +315,13 @@ void revk_enable_wifi (void);
  void revk_disable_wifi (void);
  void revk_enable_ap (void);
  void revk_disable_ap (void);
@@ -12,14 +45,29 @@ index 2b00c5f..d108606 100644
 + * reads, which is not enough when the radio has been closed to save power. */
 +void revk_ap_start (void);
 +void revk_ap_stop (void);
++esp_err_t revk_transfer_ap (bool enabled);
  void revk_enable_settings (void);
  void revk_disable_settings (void);
  
 diff --git a/revk.c b/revk.c
-index df1f53f..eda8ec7 100644
+index df1f53f..767201b 100644
 --- a/revk.c
 +++ b/revk.c
-@@ -1857,10 +1857,15 @@ ip_event_handler (void *arg, esp_event_base_t event_base, int32_t event_id, void
+@@ -1,4 +1,4 @@
+-// Main control code, working with WiFi, MQTT, and managing settings and OTA Copyright Â ©2019 - 25 Adrian Kennard Andrews & Arnold Ltd
++// Main control code, working with WiFi, MQTT, and managing settings and OTA Copyright Â©2019 - 25 Adrian Kennard Andrews & Arnold Ltd
+ static const char __attribute__((unused)) * TAG = "RevK";
+ 
+ //#define       SETTING_DEBUG
+@@ -349,6 +349,7 @@ static app_callback_t *app_callback = NULL;
+ lwmqtt_t mqtt_client[CONFIG_REVK_MQTT_CLIENTS] = { };
+ 
+ static uint32_t restart_time = 0;
++static bool transfer_ap;
+ uint32_t revk_nvs_time = 0;
+ static char *restart_reason = NULL;
+ #ifdef	CONFIG_REVK_OLD_SETTINGS
+@@ -1857,10 +1858,15 @@ ip_event_handler (void *arg, esp_event_base_t event_base, int32_t event_id, void
              }
           }
           break;
@@ -35,7 +83,26 @@ index df1f53f..eda8ec7 100644
        case IP_EVENT_ETH_LOST_IP:
           break;
        default:
-@@ -5402,6 +5407,44 @@ ap_stop (void)
+@@ -2778,7 +2784,7 @@ task (void *pvParameters)
+          if (!b.disableap && !*wifissid)
+             ap_start ();
+ #endif
+-         if (apstoptime && apstoptime < now)
++         if (!transfer_ap && apstoptime && apstoptime < now)
+             ap_stop ();
+ #endif
+          if (revk_nvs_time && revk_nvs_time < now)
+@@ -3256,7 +3262,8 @@ revk_start (void)
+    }
+ #endif
+ #ifdef	CONFIG_REVK_WIFI
+-   wifi_init ();
++   if (!b.disablewifi)
++      wifi_init ();
+ #endif
+ #ifdef	CONFIG_REVK_MESH
+    mesh_init ();
+@@ -5402,6 +5409,86 @@ ap_stop (void)
  #endif
     esp_wifi_set_mode (mode == WIFI_MODE_APSTA ? WIFI_MODE_STA : WIFI_MODE_NULL);
  }
@@ -77,299 +144,63 @@ index df1f53f..eda8ec7 100644
 +{                               // Stop the AP now rather than at the next timeout
 +   ap_stop ();
 +}
++
++/* Transfer AP uses the application's existing HTTP server, not a portal. */
++esp_err_t
++revk_transfer_ap (bool enabled)
++{
++   if (enabled && transfer_ap) return ESP_OK;
++   if (!ap_netif) return ESP_ERR_INVALID_STATE;
++   b.disablewifi = 1;
++   b.disableap = 1;
++   apstoptime = 0;
++   transfer_ap = false;
++   wifi_mode_t mode;
++   esp_err_t err = esp_wifi_get_mode (&mode);
++   if (err == ESP_ERR_WIFI_NOT_INIT)
++   {
++      if (!enabled) return ESP_OK;
++      wifi_init_config_t init = WIFI_INIT_CONFIG_DEFAULT ();
++      if ((err = esp_wifi_init (&init))) return err;
++   } else if (err) return err;
++   esp_wifi_stop ();
++   if (!enabled) return esp_wifi_set_mode (WIFI_MODE_NULL);
++   wifi_config_t cfg = {0};
++   snprintf ((char *) cfg.ap.ssid, sizeof (cfg.ap.ssid), "OpenMic-%.4s", revk_id + 8);
++   cfg.ap.ssid_len = strlen ((char *) cfg.ap.ssid);
++   cfg.ap.channel = 1;
++   cfg.ap.max_connection = 2;
++   cfg.ap.authmode = WIFI_AUTH_OPEN;
++   if ((err = esp_wifi_set_storage (WIFI_STORAGE_RAM)) ||
++       (err = esp_wifi_set_mode (WIFI_MODE_AP)) ||
++       (err = esp_wifi_set_config (WIFI_IF_AP, &cfg))) return err;
++   esp_netif_ip_info_t info = {0};
++   IP4_ADDR (&info.ip, 192, 168, 4, 1);
++   info.gw = info.ip;
++   IP4_ADDR (&info.netmask, 255, 255, 255, 0);
++   esp_netif_dhcps_stop (ap_netif);
++   if ((err = esp_netif_set_ip_info (ap_netif, &info)) ||
++       (err = esp_netif_dhcps_start (ap_netif)) ||
++       (err = esp_wifi_start ())) return err;
++   transfer_ap = true;
++   ESP_LOGI (TAG, "Transfer AP %s at 192.168.4.1", cfg.ap.ssid);
++   return ESP_OK;
++}
  #endif
  
  int8_t
 diff --git a/settings.def b/settings.def
-index b50dcbf..c304b92 100644
+index b50dcbf..e2c6b01 100644
 --- a/settings.def
 +++ b/settings.def
-@@ -1,144 +1,144 @@
--#ifdef	CONFIG_REVK_SETTINGS_PASSWORD
--c32	password				.revk .hide .secret	// Settings password<br>(not sent securely so use with care)
--#endif
--#ifdef	CONFIG_REVK_COOKIE_PASSWORD
--c32	cookie					.revk .hide .live .secret	// Simple cookie password<br>(not secure against snooping)
--#endif
--#ifdef  CONFIG_MDNS_MAX_INTERFACES
--s	hostname				.revk .hide		// Hostname[.local]<br>(used in DHCP and MQTT)
--s	instance				.revk .hide		// Descriptive name of host, default is hostname
--#else
--s	hostname				.revk .hide		// Host name<br>(used in DHCP and MQTT)
--#endif
--
--s	ota.host	CONFIG_REVK_OTAHOST	.revk	.live		// OTA hostname
--u8	ota.days	CONFIG_REVK_OTADAYS	.revk			// OTA auto load (days)
--u16	ota.start	600			.revk			// OTA check after startup (min seconds)
--bit	ota.auto	1			.revk	.hide .live	// OTA auto upgrade
--bit	ota.tls		0			.revk	.live		// OTA use https (users more memory)
--#ifdef	CONFIG_REVK_WEB_BETA
--bit	ota.beta				.revk	.hide .live	// OTA from beta release
--#endif
--blob	ota.cert	CONFIG_REVK_OTACERT	.revk	.base64	// OTA cert of otahost
--
--bit	dark					.revk .live			// Default LED off
--
--s	ntphost		CONFIG_REVK_NTPHOST	.revk			// NTP host
--s	tz		CONFIG_REVK_TZ		.revk	.hide		// Timezone (<a href='https://gist.github.com/alwynallan/24d96091655391107939' target=_blank>info</a>)
--u32	watchdogtime	CONFIG_REVK_WATCHDOG	.revk			// Watchdog (seconds)
--#ifdef  CONFIG_IDF_TARGET_ESP32S3
--u16	usbuptime	CONFIG_REVK_USBUPTIME	.revk			// USB  turns off after this many seconds
--#endif
--#ifdef  CONFIG_IDF_TARGET_ESP32S3
--gpio	factorygpio	CONFIG_REVK_GPIO_RESET	.revk			// Factory reset GPIO (press 3 times)
--#else
--gpio	factorygpio				.revk			// Factory reset GPIO (press 3 times)
--#endif
--
--s	topic.group				.revk .array=2	// MQTT Alternative hostname accepted for commands
--s	topic.command	command			.revk .old="prefixcommand"			// MQTT Topic for commands 
--s	topic.setting	setting			.revk .old="prefixsetting"			// MQTT Topic for settings
--s	topic.state	state			.revk .old="prefixstate"			// MQTT Topic for state
--s	topic.event	event			.revk .old="prefixevent"			// MQTT Topic for event
--s	topic.info	info			.revk .old="prefixinfo"			// MQTT Topic for info
--s	topic.error	error			.revk .old="prefixerror"			// MQTT Topic for error
--s	topic.ha	homeassistant		.revk						// MQTT Topic for homeassistant
--bit	prefix.app	CONFIG_REVK_PREFIXAPP	.revk			// MQTT use appname/ in front of hostname in topic
--bit	prefix.host	CONFIG_REVK_PREFIXHOST	.revk			// MQTT use (appname/)hostname/topic instead of topic/(appname/)hostname
--
--#ifdef	CONFIG_REVK_BLINK_DEF
--#ifdef	CONFIG_REVK_BLINK_WS2812_DEF
--#ifdef	CONFIG_REVK_LED_TEST
--gpio	blink		CONFIG_REVK_BLINK	.revk	.array=2	// WS2812 LED, and loop test
--#else
--gpio	blink		CONFIG_REVK_BLINK	.revk			// WS2812 LED
--#endif
--bit	ws2812rgb	0			.revk			// Reverse green and red on WS2812 LED
--#else
--#ifdef	CONFIG_REVK_LED_TEST
--gpio	blink		CONFIG_REVK_BLINK	.revk	.array=3	// R, G, B LED array (for WS2818, set first two the same, third can be loop test)
--#else
--gpio	blink		CONFIG_REVK_BLINK	.revk	.array=3	// R, G, B LED array (for WS2812, set first two the same)
--#endif
--#endif
--#endif
--
--#ifdef  CONFIG_REVK_APMODE
--#ifdef	CONFIG_REVK_APCONFIG
--u16	ap.port		CONFIG_REVK_APPORT	.revk			// TCP port for config web pages on AP
--#endif
--u32	ap.time		CONFIG_REVK_APTIME	.revk			// Limit AP to time (seconds)
--u32	ap.wait		CONFIG_REVK_APWAIT	.revk			// Wait off line before starting AP (seconds)
--gpio	ap.gpio		CONFIG_REVK_APGPIO	.revk			// Start AP on GPIO
--#endif
--
--
--#ifdef  CONFIG_REVK_MQTT
--s	mqtt.host	CONFIG_REVK_MQTTHOST	.revk	.array=CONFIG_REVK_MQTT_CLIENTS .hide			// MQTT hostname
--u16	mqtt.port	CONFIG_REVK_MQTTPORT	.revk	.array=CONFIG_REVK_MQTT_CLIENTS				// MQTT port
--s	mqtt.user	CONFIG_REVK_MQTTUSER	.revk	.array=CONFIG_REVK_MQTT_CLIENTS .hide			// MQTT username
--s	mqtt.pass	CONFIG_REVK_MQTTPASS	.revk	.array=CONFIG_REVK_MQTT_CLIENTS	.secret .hide		// MQTT password
--blob	mqtt.cert	CONFIG_REVK_MQTTCERT	.revk	.array=CONFIG_REVK_MQTT_CLIENTS	.base64 		// MQTT CA certificate (for mqtts)
--#endif  
--blob	client.key				.revk	.base64 	// Client Key (MQTT TLS)
--blob	client.cert				.revk	.base64 	// Client certificate (MQTT TLS)
--
--#if     defined(CONFIG_REVK_WIFI) || defined(CONFIG_REVK_MESH)
--u16	wifi.reset	CONFIG_REVK_WIFIRESET	.revk 			// Restart if WiFi off for this long (seconds)
+@@ -85,8 +85,8 @@ blob	client.cert				.revk	.base64 	// Client certificate (MQTT TLS)
+ 
+ #if     defined(CONFIG_REVK_WIFI) || defined(CONFIG_REVK_MESH)
+ u16	wifi.reset	CONFIG_REVK_WIFIRESET	.revk 			// Restart if WiFi off for this long (seconds)
 -s	wifi.ssid	CONFIG_REVK_WIFISSID	.revk	.hide		// WiFI SSID (name)
 -s	wifi.pass	CONFIG_REVK_WIFIPASS	.revk	.hide .secret	// WiFi password
--s	wifi.ip		CONFIG_REVK_WIFIIP	.revk			// WiFi Fixed IP/len or IPv6
--s	wifi.gw		CONFIG_REVK_WIFIGW	.revk			// WiFi Fixed gateway
--s	wifi.dns	CONFIG_REVK_WIFIDNS	.revk	.array=3	// WiFi fixed DNS
--o6	wifi.bssid	CONFIG_REVK_WIFIBSSID	.revk	.hex		// WiFI BSSID
--u8	wifi.chan	CONFIG_REVK_WIFICHAN	.revk			// WiFI channel
--u16	wifi.uptime	CONFIG_REVK_WIFIUPTIME	.revk			// WiFI turns off after this many seconds
--bit	wifi.ps		CONFIG_REVK_WIFIPS	.revk			// WiFi power save
--bit	wifi.maxps	CONFIG_REVK_WIFIMAXPS	.revk			// WiFi power save (max)
--#ifdef CONFIG_REVK_ETHERNET
--bit	wifi.minpower	0			.revk			// Reduce WiFi TX power to minimum (2 dBm) â€” useful when Ethernet is primary and WiFi cannot be disabled
--bit	wifi.noeth	0			.revk			// Turn off WiFi when Ethernet online
--#endif
--#endif
--
--
--#ifndef	CONFIG_REVK_MESH
--s	ap.ssid		CONFIG_REVK_APSSID	.revk			// AP mode SSID (name)
--s	ap.pass		CONFIG_REVK_APPASS	.revk	.secret	// AP mode password
--u8	ap.max		CONFIG_REVK_APMAX	.revk	 .hide	// AP max clients
--s	ap.ip		CONFIG_REVK_APIP	.revk			// AP mode block
--bit	ap.lr		CONFIG_REVK_APLR	.revk			// AP LR mode
--bit	ap.hide		CONFIG_REVK_APHIDE	.revk			// AP hide SSID
--#endif
--
--
--#ifdef	CONFIG_REVK_MESH
--//  Not something you should changing usually so leave as MQTT only
--s	nodename				.revk .hide				// Mesh node name
--u16	mesh.reset	CONFIG_REVK_MESHRESET	.revk .hide				// Reset if mesh off for this long (seconds)
--o6	mesh.id		CONFIG_REVK_MESHID	.revk	.hex .hide			// Mesh ID (hex)
--o16	mesh.key				.revk	.secret	.hex .hide	// Mesh key
--u16	mesh.width	CONFIG_REVK_MESHWIDTH	.revk .hide				// Mesh width
--u16	mesh.depth	CONFIG_REVK_MESHDEPTH	.revk .hide				// Mesh depth
--u16	mesh.max	CONFIG_REVK_MESHMAX	.revk .hide				// Mesh max devices
--s	mesh.pass	CONFIG_REVK_MESHPASS	.revk	.secret .hide		// Mesh AP password
--bit	mesh.lr		CONFIG_REVK_MESHLR	.revk .hide				// Mesh use LR mode
--bit	mesh.root				.revk .hide				// This is preferred mesh root
--#endif
--
--#ifdef	CONFIG_REVK_ETH_KSZ8851SNL
--gpio	eth.cs		CONFIG_REVK_ETH_CS	.revk					// Ethernet SPI CS
--gpio	eth.mosi	CONFIG_REVK_ETH_MOSI	.revk					// Ethernet SPI MOSI
--gpio	eth.clk		CONFIG_REVK_ETH_CLK	.revk					// Ethernet SPI CLK
--gpio	eth.miso	CONFIG_REVK_ETH_MISO	.revk					// Ethernet SPI MISO
--gpio	eth.wol		CONFIG_REVK_ETH_WOL	.revk					// Ethernet SPI Wake on LAN
--gpio	eth.int		CONFIG_REVK_ETH_INT	.revk					// Ethernet SPI INT
--gpio	eth.rst		CONFIG_REVK_ETH_RST	.revk					// Ethernet SPI RST
--gpio	eth.poeload	CONFIG_REVK_ETH_POELOAD	.revk					// Ethernet POE load
--#if	CONFIG_REVK_ETH_POE_TIMER >= 0 && CONFIG_REVK_ETH_POE_LEDC >= 0
--bit	eth.poepwm	1			.revk .fix				// Ethernet POE load PWM rather than just turning off
--#endif
--s	eth.ip					.revk					// Ethernet Fixed IP/len or IPv6
--s	eth.gw					.revk					// Ethernet Fixed gateway
--s	eth.dns					.revk	.array=3			// Ethernet fixed DNS
--#endif
-+#ifdef	CONFIG_REVK_SETTINGS_PASSWORD
-+c32	password				.revk .hide .secret	// Settings password<br>(not sent securely so use with care)
-+#endif
-+#ifdef	CONFIG_REVK_COOKIE_PASSWORD
-+c32	cookie					.revk .hide .live .secret	// Simple cookie password<br>(not secure against snooping)
-+#endif
-+#ifdef  CONFIG_MDNS_MAX_INTERFACES
-+s	hostname				.revk .hide		// Hostname[.local]<br>(used in DHCP and MQTT)
-+s	instance				.revk .hide		// Descriptive name of host, default is hostname
-+#else
-+s	hostname				.revk .hide		// Host name<br>(used in DHCP and MQTT)
-+#endif
-+
-+s	ota.host	CONFIG_REVK_OTAHOST	.revk	.live		// OTA hostname
-+u8	ota.days	CONFIG_REVK_OTADAYS	.revk			// OTA auto load (days)
-+u16	ota.start	600			.revk			// OTA check after startup (min seconds)
-+bit	ota.auto	1			.revk	.hide .live	// OTA auto upgrade
-+bit	ota.tls		0			.revk	.live		// OTA use https (users more memory)
-+#ifdef	CONFIG_REVK_WEB_BETA
-+bit	ota.beta				.revk	.hide .live	// OTA from beta release
-+#endif
-+blob	ota.cert	CONFIG_REVK_OTACERT	.revk	.base64	// OTA cert of otahost
-+
-+bit	dark					.revk .live			// Default LED off
-+
-+s	ntphost		CONFIG_REVK_NTPHOST	.revk			// NTP host
-+s	tz		CONFIG_REVK_TZ		.revk	.hide		// Timezone (<a href='https://gist.github.com/alwynallan/24d96091655391107939' target=_blank>info</a>)
-+u32	watchdogtime	CONFIG_REVK_WATCHDOG	.revk			// Watchdog (seconds)
-+#ifdef  CONFIG_IDF_TARGET_ESP32S3
-+u16	usbuptime	CONFIG_REVK_USBUPTIME	.revk			// USB  turns off after this many seconds
-+#endif
-+#ifdef  CONFIG_IDF_TARGET_ESP32S3
-+gpio	factorygpio	CONFIG_REVK_GPIO_RESET	.revk			// Factory reset GPIO (press 3 times)
-+#else
-+gpio	factorygpio				.revk			// Factory reset GPIO (press 3 times)
-+#endif
-+
-+s	topic.group				.revk .array=2	// MQTT Alternative hostname accepted for commands
-+s	topic.command	command			.revk .old="prefixcommand"			// MQTT Topic for commands 
-+s	topic.setting	setting			.revk .old="prefixsetting"			// MQTT Topic for settings
-+s	topic.state	state			.revk .old="prefixstate"			// MQTT Topic for state
-+s	topic.event	event			.revk .old="prefixevent"			// MQTT Topic for event
-+s	topic.info	info			.revk .old="prefixinfo"			// MQTT Topic for info
-+s	topic.error	error			.revk .old="prefixerror"			// MQTT Topic for error
-+s	topic.ha	homeassistant		.revk						// MQTT Topic for homeassistant
-+bit	prefix.app	CONFIG_REVK_PREFIXAPP	.revk			// MQTT use appname/ in front of hostname in topic
-+bit	prefix.host	CONFIG_REVK_PREFIXHOST	.revk			// MQTT use (appname/)hostname/topic instead of topic/(appname/)hostname
-+
-+#ifdef	CONFIG_REVK_BLINK_DEF
-+#ifdef	CONFIG_REVK_BLINK_WS2812_DEF
-+#ifdef	CONFIG_REVK_LED_TEST
-+gpio	blink		CONFIG_REVK_BLINK	.revk	.array=2	// WS2812 LED, and loop test
-+#else
-+gpio	blink		CONFIG_REVK_BLINK	.revk			// WS2812 LED
-+#endif
-+bit	ws2812rgb	0			.revk			// Reverse green and red on WS2812 LED
-+#else
-+#ifdef	CONFIG_REVK_LED_TEST
-+gpio	blink		CONFIG_REVK_BLINK	.revk	.array=3	// R, G, B LED array (for WS2818, set first two the same, third can be loop test)
-+#else
-+gpio	blink		CONFIG_REVK_BLINK	.revk	.array=3	// R, G, B LED array (for WS2812, set first two the same)
-+#endif
-+#endif
-+#endif
-+
-+#ifdef  CONFIG_REVK_APMODE
-+#ifdef	CONFIG_REVK_APCONFIG
-+u16	ap.port		CONFIG_REVK_APPORT	.revk			// TCP port for config web pages on AP
-+#endif
-+u32	ap.time		CONFIG_REVK_APTIME	.revk			// Limit AP to time (seconds)
-+u32	ap.wait		CONFIG_REVK_APWAIT	.revk			// Wait off line before starting AP (seconds)
-+gpio	ap.gpio		CONFIG_REVK_APGPIO	.revk			// Start AP on GPIO
-+#endif
-+
-+
-+#ifdef  CONFIG_REVK_MQTT
-+s	mqtt.host	CONFIG_REVK_MQTTHOST	.revk	.array=CONFIG_REVK_MQTT_CLIENTS .hide			// MQTT hostname
-+u16	mqtt.port	CONFIG_REVK_MQTTPORT	.revk	.array=CONFIG_REVK_MQTT_CLIENTS				// MQTT port
-+s	mqtt.user	CONFIG_REVK_MQTTUSER	.revk	.array=CONFIG_REVK_MQTT_CLIENTS .hide			// MQTT username
-+s	mqtt.pass	CONFIG_REVK_MQTTPASS	.revk	.array=CONFIG_REVK_MQTT_CLIENTS	.secret .hide		// MQTT password
-+blob	mqtt.cert	CONFIG_REVK_MQTTCERT	.revk	.array=CONFIG_REVK_MQTT_CLIENTS	.base64 		// MQTT CA certificate (for mqtts)
-+#endif  
-+blob	client.key				.revk	.base64 	// Client Key (MQTT TLS)
-+blob	client.cert				.revk	.base64 	// Client certificate (MQTT TLS)
-+
-+#if     defined(CONFIG_REVK_WIFI) || defined(CONFIG_REVK_MESH)
-+u16	wifi.reset	CONFIG_REVK_WIFIRESET	.revk 			// Restart if WiFi off for this long (seconds)
 +s	wifi.ssid	CONFIG_REVK_WIFISSID	.revk	.hide .live		// WiFI SSID (name)
 +s	wifi.pass	CONFIG_REVK_WIFIPASS	.revk	.hide .secret .live	// WiFi password
-+s	wifi.ip		CONFIG_REVK_WIFIIP	.revk			// WiFi Fixed IP/len or IPv6
-+s	wifi.gw		CONFIG_REVK_WIFIGW	.revk			// WiFi Fixed gateway
-+s	wifi.dns	CONFIG_REVK_WIFIDNS	.revk	.array=3	// WiFi fixed DNS
-+o6	wifi.bssid	CONFIG_REVK_WIFIBSSID	.revk	.hex		// WiFI BSSID
-+u8	wifi.chan	CONFIG_REVK_WIFICHAN	.revk			// WiFI channel
-+u16	wifi.uptime	CONFIG_REVK_WIFIUPTIME	.revk			// WiFI turns off after this many seconds
-+bit	wifi.ps		CONFIG_REVK_WIFIPS	.revk			// WiFi power save
-+bit	wifi.maxps	CONFIG_REVK_WIFIMAXPS	.revk			// WiFi power save (max)
-+#ifdef CONFIG_REVK_ETHERNET
-+bit	wifi.minpower	0			.revk			// Reduce WiFi TX power to minimum (2 dBm) â€” useful when Ethernet is primary and WiFi cannot be disabled
-+bit	wifi.noeth	0			.revk			// Turn off WiFi when Ethernet online
-+#endif
-+#endif
-+
-+
-+#ifndef	CONFIG_REVK_MESH
-+s	ap.ssid		CONFIG_REVK_APSSID	.revk			// AP mode SSID (name)
-+s	ap.pass		CONFIG_REVK_APPASS	.revk	.secret	// AP mode password
-+u8	ap.max		CONFIG_REVK_APMAX	.revk	 .hide	// AP max clients
-+s	ap.ip		CONFIG_REVK_APIP	.revk			// AP mode block
-+bit	ap.lr		CONFIG_REVK_APLR	.revk			// AP LR mode
-+bit	ap.hide		CONFIG_REVK_APHIDE	.revk			// AP hide SSID
-+#endif
-+
-+
-+#ifdef	CONFIG_REVK_MESH
-+//  Not something you should changing usually so leave as MQTT only
-+s	nodename				.revk .hide				// Mesh node name
-+u16	mesh.reset	CONFIG_REVK_MESHRESET	.revk .hide				// Reset if mesh off for this long (seconds)
-+o6	mesh.id		CONFIG_REVK_MESHID	.revk	.hex .hide			// Mesh ID (hex)
-+o16	mesh.key				.revk	.secret	.hex .hide	// Mesh key
-+u16	mesh.width	CONFIG_REVK_MESHWIDTH	.revk .hide				// Mesh width
-+u16	mesh.depth	CONFIG_REVK_MESHDEPTH	.revk .hide				// Mesh depth
-+u16	mesh.max	CONFIG_REVK_MESHMAX	.revk .hide				// Mesh max devices
-+s	mesh.pass	CONFIG_REVK_MESHPASS	.revk	.secret .hide		// Mesh AP password
-+bit	mesh.lr		CONFIG_REVK_MESHLR	.revk .hide				// Mesh use LR mode
-+bit	mesh.root				.revk .hide				// This is preferred mesh root
-+#endif
-+
-+#ifdef	CONFIG_REVK_ETH_KSZ8851SNL
-+gpio	eth.cs		CONFIG_REVK_ETH_CS	.revk					// Ethernet SPI CS
-+gpio	eth.mosi	CONFIG_REVK_ETH_MOSI	.revk					// Ethernet SPI MOSI
-+gpio	eth.clk		CONFIG_REVK_ETH_CLK	.revk					// Ethernet SPI CLK
-+gpio	eth.miso	CONFIG_REVK_ETH_MISO	.revk					// Ethernet SPI MISO
-+gpio	eth.wol		CONFIG_REVK_ETH_WOL	.revk					// Ethernet SPI Wake on LAN
-+gpio	eth.int		CONFIG_REVK_ETH_INT	.revk					// Ethernet SPI INT
-+gpio	eth.rst		CONFIG_REVK_ETH_RST	.revk					// Ethernet SPI RST
-+gpio	eth.poeload	CONFIG_REVK_ETH_POELOAD	.revk					// Ethernet POE load
-+#if	CONFIG_REVK_ETH_POE_TIMER >= 0 && CONFIG_REVK_ETH_POE_LEDC >= 0
-+bit	eth.poepwm	1			.revk .fix				// Ethernet POE load PWM rather than just turning off
-+#endif
-+s	eth.ip					.revk					// Ethernet Fixed IP/len or IPv6
-+s	eth.gw					.revk					// Ethernet Fixed gateway
-+s	eth.dns					.revk	.array=3			// Ethernet fixed DNS
-+#endif
+ s	wifi.ip		CONFIG_REVK_WIFIIP	.revk			// WiFi Fixed IP/len or IPv6
+ s	wifi.gw		CONFIG_REVK_WIFIGW	.revk			// WiFi Fixed gateway
+ s	wifi.dns	CONFIG_REVK_WIFIDNS	.revk	.array=3	// WiFi fixed DNS

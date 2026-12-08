@@ -4,15 +4,17 @@
 static const char TAG[] = "OpenMic";
 
 #include "revk.h"
-#include "esp_app_desc.h"
-#include "nvs.h"
-#include <string.h>
 #include "esp_sleep.h"
+#include <stdatomic.h>
+#include "nvs.h"
+#include "vad/esp_vad.h"
+
+// Set to 0 to restore wireless features and indicators.
+#define OPENMIC_ENDURANCE_TEST 1
 #include "esp_task_wdt.h"
-#include "esp_timer.h"
+#include <netdb.h>
 #include <driver/gpio.h>
 #include <sys/time.h>
-#include <utime.h>
 #include <driver/uart.h>
 #include <driver/i2c.h>
 #include <driver/i2s_std.h>
@@ -24,30 +26,53 @@ static const char TAG[] = "OpenMic";
 #include "esp_adc/adc_oneshot.h"
 #include "esp_adc/adc_cali.h"
 #include "esp_adc/adc_cali_scheme.h"
+#include "esp_http_client.h"
+#include <esp_http_server.h>
+#include "esp_crt_bundle.h"
 #include "tinyusb.h"
 #include "tusb_msc_storage.h"
 #include "fft.h"
 #include "math.h"
 #include "esp_vfs_fat.h"
-#include <ctype.h>
 #include <dirent.h>
 #include <sys/dirent.h>
 #include <sys/stat.h>
 #include <sip.h>
+#include <halib.h>
 #include <ir.h>
 #include "ble.h"
-#include "recorder_ap.h"
-#include "board_test.h"
-#include <stdatomic.h>
-#include <fcntl.h>
-#include <errno.h>
-#include <unistd.h>
 
 float voltage = NAN;
 #define ADC_SCALE       (3)     // Resistor ratio
 #define ADC_ATTEN       ADC_ATTEN_DB_6
 #define	BAT_EMPTY	3100    // mV
 #define	BAT_FULL	4100    // mV
+
+/* Whether the radio is up. Mirrors the calls this file makes to
+ * revk_enable_wifi()/revk_disable_wifi(), and is reported to the phone so it
+ * can tell "WiFi off" from "WiFi still connecting". Recording turns the radio
+ * off temporarily without changing the saved preference in wifi.start. */
+static bool wifi_running;
+static bool transfer_ap_running;
+static bool transfer_ap_selected;
+static bool wifi_credentials_changed;
+
+/* NULL means unchanged, an empty string means changed; only a non-empty
+ * string is an error. Keep failed writes from looking like a successful save. */
+static bool
+openmic_store_settings (jo_t j)
+{
+   if (!j)
+      return false;
+   const char *error = revk_setting (j);
+   jo_free (&j);
+   if (error && *error)
+   {
+      ESP_LOGE (TAG, "Cannot save WiFi settings: %s", error);
+      return false;
+   }
+   return true;
+}
 
 /* Recording progress, published to the phone.
  *
@@ -124,6 +149,9 @@ struct
    {'@', ".--.-."},
 };
 
+void sip_callback (sip_state_t state, uint8_t len, const uint8_t * data);
+void sip_debug (uint8_t rx, struct sockaddr_storage *addr, const char *message);
+
 // TODO international characters
 
 char *morsemessage = NULL;      // Malloc'd
@@ -133,18 +161,22 @@ typedef enum
 {
    MIC_IDLE,
    MIC_TEST,
+   MIC_LISTEN,
+   MIC_SIP,
    MIC_RECORD,
 } mic_mode_t;
-static _Atomic mic_mode_t mic_mode = MIC_TEST;
+mic_mode_t mic_mode = MIC_TEST;
 
 typedef enum
 {
    SPK_IDLE,
+   SPK_SIP,
    SPK_TONE,
    SPK_WAV,
 } spk_mode_t;
 spk_mode_t spk_mode = 0;
 
+sip_state_t sip_mode = 0;
 
 sdmmc_card_t *card = NULL;
 sdmmc_slot_config_t slot = SDMMC_SLOT_CONFIG_DEFAULT ();
@@ -163,7 +195,10 @@ struct
    uint8_t micokr:1;            // Mic R is OK
    uint8_t mictested:1;         // Mic self test has run (results are valid)
    uint8_t micon:1;             // Sounds required
+   uint8_t miconha:1;           // Sounds required (started by HA so keep WiFi on)
+   uint8_t micstarted:1;        // record started on power
    uint8_t sharedi2s:1;         // I2S shared for Mic and Spk
+   uint8_t ha:1;                // Send HA config
    uint8_t overrun:1;           // Record overrun
    uint8_t vbus:1;              // VBUS connected
    uint8_t usbmsc:1;            // USB MSC active
@@ -184,11 +219,55 @@ const char *cardstatus = NULL;  // Status of SD card
 uint64_t sdsize = 0,            // SD card data
    sdfree = 0;
 FILE *volatile sdfile = NULL;
-static TaskHandle_t sd_writer;
-static atomic_bool shutdown_requested;
-static atomic_bool sd_shutdown_ready;
-enum { CAPTURE_IDLE, CAPTURE_RUNNING, CAPTURE_DRAINING };
-static atomic_int recording_capture;
+static atomic_int sound_db = -1;
+static atomic_int vad_db = 55;
+
+bool
+openmic_set_vad_db (int db)
+{
+   nvs_handle_t nvs;
+   if (db < 30 || db > 100 || nvs_open ("sound", NVS_READWRITE, &nvs) != ESP_OK)
+      return false;
+   esp_err_t err = nvs_set_u8 (nvs, "vad_db", db);
+   if (!err)
+      err = nvs_commit (nvs);
+   nvs_close (nvs);
+   if (!err)
+      atomic_store (&vad_db, db);
+   return err == ESP_OK;
+}
+
+// ICS-43434: a 94 dB SPL, 1 kHz tone is -26 dBFS in both active modes.
+static int
+ics43434_db_spl (const uint8_t *pcm, unsigned samples, unsigned channels, unsigned bytes, unsigned rate)
+{
+   const int sensitivity = -26;
+   bool supported_rate = (rate >= 6250 && rate <= 18750) || (rate >= 23000 && rate <= 51600);
+   if (!supported_rate || !samples || (bytes != 3 && bytes != 4))
+      return -1;
+   double strongest = 0;
+   for (unsigned c = 0; c < channels; c++)
+   {
+      int64_t sum = 0, squares = 0;
+      for (unsigned i = 0; i < samples; i++)
+      {
+         const uint8_t *v = pcm + (i * channels + c) * bytes + bytes - 3;
+         int32_t x = (int8_t) v[2] * 65536 + v[1] * 256 + v[0];
+         sum += x;
+         squares += (int64_t) x * x;
+      }
+      double mean = (double) sum / samples;
+      double variance = (double) squares / samples - mean * mean;
+      if (variance > strongest)
+         strongest = variance;
+   }
+   if (strongest <= 0)
+      return 0;
+   return (int) fmax (0, round (94 - sensitivity + 10 * log10 (strongest / 35184372088832.0)));
+}
+
+static atomic_bool poweroff_pending;
+static atomic_bool sd_ready_to_poweroff;
 
 i2s_chan_handle_t mic_handle = { 0 };
 
@@ -212,8 +291,81 @@ uint8_t spkbytes = 0;           // Bytes per channel (2, 3, or 4)
 uint32_t spksamples = 0;        // Samples per collection
 uint32_t spkfreq = 0;           // Actual sample rate
 
-static _Atomic uint8_t sdin = 0,
+volatile uint8_t sdin = 0,
    sdout = 0;
+volatile uint32_t idle = 0;
+
+static httpd_handle_t webserver = NULL;
+
+const char *
+app_callback (int client, const char *prefix, const char *target, const char *suffix, jo_t j)
+{
+   if (client || !prefix || target || strcmp (prefix, topiccommand) || !suffix)
+      return NULL;              // Not for us or not a command from main MQTTS
+   if (!strcasecmp (suffix, "morse"))
+   {
+      if (morsemessage)
+         return "Wait";
+      if (jo_here (j) != JO_STRING)
+         return "JSON string";
+      // TODO allow object with custom WPM, and so on
+      morsemessage = jo_strdup (j);
+      return NULL;
+   }
+   if (!strcasecmp (suffix, "dtmf") || !strcasecmp (suffix, "tone"))
+   {
+      if (tones)
+         return "Wait";
+      if (jo_here (j) != JO_STRING)
+         return "JSON string";
+      // TODO allow object with custom timings, and so on
+      tones = jo_strdup (j);
+      return NULL;
+   }
+   if (!strcasecmp (suffix, "format"))
+   {
+      b.doformat = 1;
+      return NULL;
+   }
+   if (suffix && ((haenable && (!strcmp (suffix, "connect") || !strcmp (suffix, "status"))) || !strcmp (suffix, "setting")))
+   {
+      b.ha = 1;
+      return NULL;
+   }
+   if (!strcasecmp (suffix, "record"))
+   {
+      if (jo_strcmp (j, "ON"))
+      {
+         if (!b.sdmount)
+            return "Not mounted";
+         b.miconha = 1;
+         b.micstarted = 0;
+         b.micon = 1;
+         b.status = 1;
+      } else
+      {
+         b.miconha = 0;
+         b.micon = 0;
+         b.status = 1;
+      }
+      return NULL;
+   }
+   if (!strcasecmp (suffix, "restart"))
+   {
+      sip_dereg ();
+      return NULL;
+   }
+   return NULL;
+}
+
+#ifdef CONFIG_REVK_HALIB
+void
+send_ha_config (void)
+{
+   b.ha = 0;
+   ha_config_switch ("record", .name = "Record", .cmd = "/record", .stat = "", .field = "record", .icon = "mdi:microphone", .delete = !haenable);
+}
+#endif
 
 void
 revk_state_extra (jo_t j)
@@ -241,6 +393,113 @@ revk_state_extra (jo_t j)
       jo_string (j, "card", cardstatus);
 }
 
+void
+revk_web_extra (httpd_req_t *req, int page)
+{
+   if (micws.set)
+   {
+      revk_web_setting (req, NULL, "micgain");
+      revk_web_setting (req, NULL, "micstereo");
+      if (!micstereo)
+         revk_web_setting (req, NULL, "micright");
+   }
+   if (sdcmd.set)
+   {
+      if (micws.set && led_lr)
+         revk_web_setting (req, NULL, "micbeep");
+      revk_web_setting (req, NULL, "micstart");
+      revk_web_setting (req, NULL, "sdsynctime");
+      revk_web_setting (req, NULL, "sdrectime");
+      revk_web_setting (req, NULL, "sddelete");
+      revk_web_setting (req, NULL, "sdupload");
+      revk_web_setting (req, NULL, "sdusb");
+      revk_web_setting (req, NULL, "haenable");
+      revk_web_setting (req, NULL, "wifilock");
+      revk_web_setting (req, NULL, "wifirecord");
+   }
+   if (vbus.set)
+   {
+      revk_web_setting (req, NULL, "wifiusb");
+      if (autooff)
+         revk_web_setting (req, NULL, "autousb");
+   }
+   revk_web_setting (req, NULL, "autooff");
+   if (micws.set || spklrc.set)
+   {
+      revk_web_setting (req, NULL, "siphost");
+      revk_web_setting (req, NULL, "sipuser");
+      revk_web_setting (req, NULL, "sippass");
+      revk_web_setting (req, NULL, "sipoutgoing");
+   }
+   if (spklrc.set)
+   {
+      revk_web_setting (req, NULL, "morsestart");
+   }
+}
+
+static void
+register_uri (const httpd_uri_t *uri_struct)
+{
+   esp_err_t res = httpd_register_uri_handler (webserver, uri_struct);
+   if (res != ESP_OK)
+   {
+      ESP_LOGE (TAG, "Failed to register %s, error code %d", uri_struct->uri, res);
+   }
+}
+
+static void
+register_post_uri (const char *uri, esp_err_t (*handler) (httpd_req_t *r))
+{
+   httpd_uri_t uri_struct = {
+      .uri = uri,
+      .method = HTTP_POST,
+      .handler = handler,
+   };
+   register_uri (&uri_struct);
+}
+
+static void
+register_get_uri (const char *uri, esp_err_t (*handler) (httpd_req_t *r))
+{
+   httpd_uri_t uri_struct = {
+      .uri = uri,
+      .method = HTTP_GET,
+      .handler = handler,
+   };
+   register_uri (&uri_struct);
+}
+
+/* Send phones to the front page when they probe for connectivity.
+ *
+ * A phone that joins the setup hotspot asks for a known address and decides
+ * from the reply whether the network needs a sign-in page. Answering 404 tells
+ * it "nothing to do here", so the hotspot looks broken: the user joins it and
+ * no page is ever offered. A redirect is what makes the notification appear.
+ *
+ * Only the probe URLs are redirected; a genuinely missing file still gets a
+ * 404, so download errors stay honest. Android appends a UUID to the probe, so
+ * the match is on the prefix. */
+static esp_err_t
+web_not_found (httpd_req_t *req, httpd_err_code_t error)
+{
+   (void) error;
+   static const char *const probes[] = {
+      "/generate_204", "/gen_204", "/hotspot-detect", "/connecttest",
+      "/ncsi.txt", "/success.txt", "/library/test/success", "/redirect",
+   };
+   for (int i = 0; i < sizeof (probes) / sizeof (*probes); i++)
+      if (!strncmp (req->uri, probes[i], strlen (probes[i])))
+      {
+         httpd_resp_set_status (req, "302 Found");
+         httpd_resp_set_hdr (req, "Location", "/");
+         httpd_resp_set_hdr (req, "Cache-Control", "no-store");
+         return httpd_resp_send (req, NULL, 0);
+      }
+   httpd_resp_send_404 (req);
+   return ESP_OK;
+}
+
+
 // Recording file names are NNNN-YYYYMMDDTHHMMSS.WAV (or NNNN-.WAV), so allow only safe characters
 static int
 wav_name_ok (const char *name)
@@ -250,7 +509,7 @@ wav_name_ok (const char *name)
    const char *p = name;
    while (isdigit ((unsigned char) *p))
       p++;
-   if (*p != '-' && *p != '_')
+   if (*p != '-')
       return 0;
    size_t l = strlen (name);
    if (l < 6 || l > 80 || strcasecmp (name + l - 4, ".wav"))
@@ -261,260 +520,322 @@ wav_name_ok (const char *name)
    return 1;
 }
 
-/* FFF5 selects a closed recording by directory index, then reads it by offset.
- * Each request closes the file before returning to the BLE host. */
-static SemaphoreHandle_t sd_mutex;
-// Protected by sd_mutex. Only the selected, closed recording can be read.
-static uint8_t file_window[4096];
-static uint32_t window_offset;
-static size_t window_length;
-
-bool recorder_files_idle(void)
+static void
+web_size (char *buf, size_t len, long long size)
 {
-   return !b.die && b.sdpresent && b.sdmount && !b.usbmsc && !b.doformat
-          && !b.micon && mic_mode != MIC_RECORD && !sdfile;
+   if (size >= 1024 * 1024)
+      snprintf (buf, len, "%.1f MB", size / 1048576.0);
+   else if (size >= 1024)
+      snprintf (buf, len, "%.1f kB", size / 1024.0);
+   else
+      snprintf (buf, len, "%lld B", size);
 }
 
-static size_t read_recording(unsigned opcode, uint32_t arg, char *selected,
-                            uint8_t *out, size_t capacity)
+/* One bounded read per sd_task iteration. No file is kept open between packets,
+ * so recording always takes priority and partial files are never exported. */
+static void
+ble_file_poll (void)
 {
-   out[0] = 2;
-   if (!recorder_files_idle()) return 1;
-   out[0] = 3;
-   char path[sizeof(sd_dir) + 82];
-   if (opcode == 1) {
-      window_length = 0;
-      selected[0] = 0;
-      DIR *dir = opendir(sd_dir);
-      if (!dir) return 1;
+   uint8_t req[OPENMIC_FILE_REQUEST_MAX], out[OPENMIC_FILE_RESPONSE_MAX] = {0};
+   size_t length;
+   if (!openmic_ble_file_request (req, &length))
+      return;
+   out[1] = req[1];
+   out[2] = req[2];
+   size_t count = 0;
+   uint32_t offset = (uint32_t) req[3] | ((uint32_t) req[4] << 8) |
+      ((uint32_t) req[5] << 16) | ((uint32_t) req[6] << 24);
+   uint32_t total = 0;
+   char name[81] = {0}, path[sizeof (sd_dir) + 82];
+   memcpy (name, req + 7, length - 7);
+   if (b.micon || mic_mode == MIC_RECORD || sdfile || rec_seg)
+      out[0] = 2;
+   else if (!b.sdmount || !b.sdpresent)
+      out[0] = 3;
+   else if (memchr (req + 7, 0, length - 7) || (name[0] && !wav_name_ok (name)))
+      out[0] = 5;
+   else if (req[0] == 1)
+   {
+      /* Lexical cursor instead of directory index: stable after reconnects and
+       * bounded memory even with a large SD card. A new scan starts at "". */
+      DIR *dir = opendir (sd_dir);
+      char next[81] = {0};
       struct dirent *entry;
-      errno = 0;
-      while ((entry = readdir(dir))) {
-         if (wav_name_ok(entry->d_name) && arg-- == 0) {
-            strcpy(selected, entry->d_name);
-            break;
+      if (!dir)
+         out[0] = 4;
+      else
+      {
+         while ((entry = readdir (dir)))
+            if (wav_name_ok (entry->d_name) && strcmp (entry->d_name, name) > 0
+                && (!next[0] || strcmp (entry->d_name, next) < 0))
+               strcpy (next, entry->d_name);
+         closedir (dir);
+         if (!next[0])
+            out[0] = 1;
+         else
+         {
+            snprintf (path, sizeof (path), "%s/%s", sd_dir, next);
+            struct stat st;
+            if (stat (path, &st) || !S_ISREG (st.st_mode) || st.st_size < 44 || st.st_size > UINT32_MAX)
+               out[0] = 4;
+            else
+            {
+               total = st.st_size;
+               count = strlen (next);
+               memcpy (out + 15, next, count);
+            }
          }
       }
-      int error = errno;
-      closedir(dir);
-      if (!selected[0]) {
-         out[0] = error ? 3 : 1;
-         return 1;
-      }
-      snprintf(path, sizeof(path), "%s/%s", sd_dir, selected);
+   }
+   else if (req[0] == 2 && wav_name_ok (name))
+   {
+      snprintf (path, sizeof (path), "%s/%s", sd_dir, name);
+      FILE *file = fopen (path, "rb");
       struct stat st;
-      if (stat(path, &st)) return 1;
-      if (!S_ISREG(st.st_mode) || st.st_size < 44 || (uint64_t)st.st_size > UINT32_MAX) {
+      if (!file)
          out[0] = 4;
-         return 1;
+      else
+      {
+         if (fstat (fileno (file), &st) || st.st_size < 44 || st.st_size > UINT32_MAX || offset > st.st_size)
+            out[0] = 5;
+         else
+         {
+            total = st.st_size;
+            size_t wanted = total - offset;
+            if (wanted > sizeof (out) - 15) wanted = sizeof (out) - 15;
+            if (fseek (file, offset, SEEK_SET)) out[0] = 4;
+            else
+            {
+               count = fread (out + 15, 1, wanted, file);
+               if (count != wanted || ferror (file)) out[0] = 4;
+            }
+         }
+         fclose (file);
       }
-      uint32_t length = st.st_size;
-      memcpy(out + 1, &length, 4); /* ESP32 little endian */
-      memcpy(out + 5, selected, strlen(selected));
-      out[0] = 0;
-      return 5 + strlen(selected);
    }
-   if (opcode != 2 || !selected[0]) return 1;
-   if (arg < window_offset || arg - window_offset >= window_length) {
-      window_length = 0;
-      snprintf(path, sizeof(path), "%s/%s", sd_dir, selected);
-      FILE *file = fopen(path, "rb");
-      if (!file) return 1;
-      window_offset = arg;
-      if (!fseek(file, arg, SEEK_SET))
-         window_length = fread(file_window, 1, sizeof(file_window), file);
-      if (ferror(file)) window_length = 0;
-      fclose(file);
+   else out[0] = 5;
+   uint32_t crc = UINT32_MAX;
+   for (size_t i = 0; i < count; i++)
+   {
+      crc ^= out[15 + i];
+      for (int bit = 0; bit < 8; bit++) crc = (crc >> 1) ^ ((crc & 1) ? 0xEDB88320u : 0);
    }
-   size_t pos = arg - window_offset;
-   size_t count = window_length - pos;
-   if (count > capacity - 1) count = capacity - 1;
-   memcpy(out + 1, file_window + pos, count);
-   if (!recorder_files_idle()) { out[0] = 2; return 1; }
-   if (count) {
-      out[0] = 0;
+   crc = ~crc;
+   for (int i = 0; i < 4; i++)
+   {
+      out[3 + i] = offset >> (i * 8);
+      out[7 + i] = total >> (i * 8);
+      out[11 + i] = crc >> (i * 8);
    }
-   return count + 1;
+   if (!out[0]) idle = 0;
+   openmic_ble_file_response (out, 15 + count);
 }
 
-size_t recorder_file_request(unsigned opcode, uint32_t arg, char *selected,
-                            uint8_t *out, size_t capacity)
+typedef struct
 {
-   if (xSemaphoreTake(sd_mutex, 0) != pdTRUE) {
-      out[0] = 2;
-      return 1;
-   }
-   size_t length = read_recording(opcode, arg, selected, out, capacity);
-   xSemaphoreGive(sd_mutex);
-   return length;
-}
-
-static esp_err_t http_card_busy(httpd_req_t *req)
-{
-   httpd_resp_set_status(req, "503 Service Unavailable");
-   return httpd_resp_sendstr(req, "SD card unavailable or recording");
-}
-
-esp_err_t recorder_http_list(httpd_req_t *req)
-{
-   struct row { struct row *next; char name[81]; unsigned long size; };
-   struct row *rows = NULL;
-   bool ok = true;
-   xSemaphoreTake(sd_mutex, portMAX_DELAY);
-   if (!recorder_files_idle()) {
-      xSemaphoreGive(sd_mutex);
-      return http_card_busy(req);
-   }
-   DIR *dir = opendir(sd_dir);
-   if (dir) {
-      for (;;) {
-         errno = 0;
-         struct dirent *entry = readdir(dir);
-         if (!entry) { ok = errno == 0; break; }
-         if (!wav_name_ok(entry->d_name)) continue;
-         char path[sizeof(sd_dir) + 82];
-         snprintf(path, sizeof(path), "%s/%.80s", sd_dir, entry->d_name);
-         struct stat st;
-         if (stat(path, &st)) { ok = false; break; }
-         if (!S_ISREG(st.st_mode) || st.st_size < 44) continue;
-         struct row *row = malloc(sizeof(*row));
-         if (!row) { ok = false; break; }
-         strcpy(row->name, entry->d_name);
-         row->size = (unsigned long)st.st_size;
-         row->next = rows;
-         rows = row;
-      }
-      closedir(dir);
-   } else ok = false;
-   xSemaphoreGive(sd_mutex);
-   esp_err_t err = ok ? httpd_resp_sendstr_chunk(req, "<h1>Recordings</h1><table>") :
-                        httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "Cannot list recordings");
-   while (rows) {
-      struct row *row = rows;
-      rows = row->next;
-      if (ok && err == ESP_OK) {
-         char html[272];
-         snprintf(html, sizeof(html), "<tr><td><a href=\"/files/download?name=%s\">%s</a></td><td>%lu B</td></tr>",
-                  row->name, row->name, row->size);
-         err = httpd_resp_sendstr_chunk(req, html);
-      }
-      free(row);
-   }
-   if (ok && err == ESP_OK) err = httpd_resp_sendstr_chunk(req, "</table>");
-   if (ok && err == ESP_OK) err = httpd_resp_sendstr_chunk(req, NULL);
-   return err;
-}
-
-esp_err_t recorder_http_download(httpd_req_t *req)
-{
-   char query[96], name[81], path[sizeof(sd_dir) + 82];
-   if (httpd_req_get_url_query_str(req, query, sizeof(query)) != ESP_OK ||
-       httpd_query_key_value(query, "name", name, sizeof(name)) != ESP_OK || !wav_name_ok(name))
-      return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Invalid recording name");
-   snprintf(path, sizeof(path), "%s/%s", sd_dir, name);
-   xSemaphoreTake(sd_mutex, portMAX_DELAY);
-   bool idle_now = recorder_files_idle();
-   struct stat st;
-   bool found = idle_now && !stat(path, &st) && S_ISREG(st.st_mode) && st.st_size >= 44;
-   xSemaphoreGive(sd_mutex);
-   if (!idle_now) return http_card_busy(req);
-   if (!found) return httpd_resp_send_err(req, HTTPD_404_NOT_FOUND, "No such recording");
-   unsigned long offset = 0, size = (unsigned long)st.st_size;
-   char range[48], content_range[80];
-   if (httpd_req_get_hdr_value_len(req, "Range")) {
-      if (httpd_req_get_hdr_value_str(req, "Range", range, sizeof(range)) != ESP_OK ||
-          strncmp(range, "bytes=", 6) || !isdigit((unsigned char)range[6]))
-         return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Invalid range");
-      char *end;
-      offset = strtoul(range + 6, &end, 10);
-      if (strcmp(end, "-") || offset >= size) {
-         httpd_resp_set_status(req, "416 Range Not Satisfiable");
-         return httpd_resp_sendstr(req, "Invalid offset");
-      }
-      snprintf(content_range, sizeof(content_range), "bytes %lu-%lu/%lu", offset, size-1, size);
-      httpd_resp_set_status(req, "206 Partial Content");
-      httpd_resp_set_hdr(req, "Content-Range", content_range);
-   }
-   httpd_resp_set_type(req, "audio/wav");
-   httpd_resp_set_hdr(req, "Accept-Ranges", "bytes");
-   const size_t block = 16384;
-   char *buf = mallocspi(block);
-   if (!buf) return httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "Out of memory");
-   esp_err_t err = ESP_OK;
-   while (offset < size && err == ESP_OK) {
-      // Release the card before writing to the socket so a slow phone cannot block recording.
-      xSemaphoreTake(sd_mutex, portMAX_DELAY);
-      FILE *file = recorder_ap_running() && recorder_files_idle() && !atomic_load(&shutdown_requested) ? fopen(path, "rb") : NULL;
-      size_t want = size - offset < block ? size - offset : block;
-      size_t got = file && !fseek(file, offset, SEEK_SET) ? fread(buf, 1, want, file) : 0;
-      if (file) fclose(file);
-      xSemaphoreGive(sd_mutex);
-      if (got != want) { err = ESP_FAIL; break; }
-      err = httpd_resp_send_chunk(req, buf, got);
-      offset += got;
-   }
-   free(buf);
-   return err == ESP_OK ? httpd_resp_sendstr_chunk(req, NULL) : err;
-}
-
-/* One owner executes a queued test; BLE may poll without blocking its host. */
-enum { SD_IDLE, SD_PENDING, SD_BUSY, SD_NO_CARD, SD_UNMOUNTED, SD_FILE_EXISTS,
-       SD_IO_ERROR, SD_MISMATCH, SD_CLEANUP_ERROR, SD_PASS };
-static atomic_int sd_test_state;
-static atomic_uint mic_levels = ATOMIC_VAR_INIT(UINT32_MAX);
-
-unsigned
-recorder_mic_levels(void)
-{
-   return atomic_load(&mic_levels);
-}
-
-const char *
-recorder_sd_test(int start)
-{
-   static const char *const names[] = {"IDLE","PENDING","BUSY","NO_CARD","UNMOUNTED",
-      "FILE_EXISTS","IO_ERROR","MISMATCH","CLEANUP_ERROR","PASS"};
-   int state = atomic_load(&sd_test_state);
-   if (start && state != SD_PENDING)
-      atomic_store(&sd_test_state, SD_PENDING);
-   return names[start ? SD_PENDING : state];
-}
+   char *name;
+   long num;
+   long long size;
+} wav_t;
 
 static int
-verify_test_file(void)
-{
-   if (!b.sdpresent) return SD_NO_CARD;
-   if (sdusb || b.usbmsc || b.micon || sdfile || b.doformat) return SD_BUSY;
-   if (!b.sdmount || !card) return SD_UNMOUNTED;
-   char path[sizeof(sd_dir) + 16];
-   snprintf(path, sizeof(path), "%s/OMTEST.TMP", sd_dir);
-   int fd = open(path, O_CREAT | O_EXCL | O_WRONLY, 0600);
-   if (fd < 0) return errno == EEXIST ? SD_FILE_EXISTS : SD_IO_ERROR;
-   unsigned char block[256];
-   int result = SD_PASS;
-   for (int n = 0; n < 16 && result == SD_PASS; n++) {
-      for (unsigned i = 0; i < sizeof(block); i++) block[i] = i ^ n;
-      if (write(fd, block, sizeof(block)) != sizeof(block)) result = SD_IO_ERROR;
+wav_sort (const void *a, const void *b)
+{                               // Newest (highest number) first
+   const wav_t *x = a,
+      *y = b;
+   return (x->num < y->num) - (x->num > y->num);
+}
+
+static esp_err_t
+web_files (httpd_req_t *req)
+{                               // List WAV files on SD card
+   idle = 0;
+   revk_web_head (req, "Recordings");
+   revk_web_send (req, "<h1>Recordings</h1>");
+   if (!b.sdmount)
+   {
+      revk_web_send (req, "<p>No SD card mounted.</p>");
+      return revk_web_foot (req, 1, 0, NULL);
    }
-   if (fsync(fd) != 0) result = SD_IO_ERROR;
-   if (close(fd) != 0) result = SD_IO_ERROR;
-   if (result == SD_PASS) {
-      fd = open(path, O_RDONLY);
-      if (fd < 0) result = SD_IO_ERROR;
-      else {
-         for (int n = 0; n < 16 && result == SD_PASS; n++) {
-            if (read(fd, block, sizeof(block)) != sizeof(block)) result = SD_IO_ERROR;
-            else for (unsigned i = 0; i < sizeof(block); i++)
-               if (block[i] != (i ^ n)) { result = SD_MISMATCH; break; }
+   wav_t *files = NULL;
+   int count = 0,
+      max = 0;
+   DIR *dir = opendir (sd_dir);
+   if (dir)
+   {
+      struct dirent *entry;
+      while ((entry = readdir (dir)))
+         if (entry->d_type == DT_REG && wav_name_ok (entry->d_name))
+         {
+            if (count == max)
+            {
+               max = max ? max * 2 : 16;
+               wav_t *new = realloc (files, max * sizeof (*files));
+               if (!new)
+                  break;
+               files = new;
+            }
+            char *filename = NULL;
+            asprintf (&filename, "%s/%s", sd_dir, entry->d_name);
+            struct stat s = { 0 };
+            int ok = filename && !stat (filename, &s);
+            free (filename);
+            if (!ok)
+               continue;
+            files[count].name = strdup (entry->d_name);
+            if (!files[count].name)
+               continue;
+            files[count].num = atoi (entry->d_name);
+            files[count].size = s.st_size;
+            count++;
          }
-         if (close(fd) != 0) result = SD_IO_ERROR;
-      }
+      closedir (dir);
    }
-   if (unlink(path) != 0) return SD_CLEANUP_ERROR;
-   return result;
+   if (count)
+      qsort (files, count, sizeof (*files), wav_sort);
+   long long total = 0;
+   for (int i = 0; i < count; i++)
+      total += files[i].size;
+   char totalbuf[32];
+   web_size (totalbuf, sizeof (totalbuf), total);
+   revk_web_send (req, "<p>%d file%s, %s</p>", count, count == 1 ? "" : "s", totalbuf);
+   if (count)
+   {
+      revk_web_send (req, "<table><tr><th align=left>File</th><th align=right>Size</th></tr>");
+      for (int i = 0; i < count; i++)
+      {
+         char sizebuf[32];
+         web_size (sizebuf, sizeof (sizebuf), files[i].size);
+         revk_web_send (req, "<tr><td><a href=\"/files/download?name=%s\">%s</a></td><td align=right>%s</td></tr>",
+                        files[i].name, files[i].name, sizebuf);
+      }
+      revk_web_send (req, "</table>");
+   } else
+      revk_web_send (req, "<p>No recordings yet.</p>");
+   for (int i = 0; i < count; i++)
+      free (files[i].name);
+   free (files);
+   return revk_web_foot (req, 1, 0, NULL);
+}
+
+static esp_err_t
+web_file_download (httpd_req_t *req)
+{                               // Download one WAV file
+   idle = 0;
+   char name[128] = "";
+   jo_t j = revk_web_query (req);
+   if (j)
+   {
+      if (jo_find (j, "name") == JO_STRING)
+      {
+         char *n = jo_strdup (j);
+         if (n)
+         {
+            snprintf (name, sizeof (name), "%s", n);
+            free (n);
+         }
+      }
+      jo_free (&j);
+   }
+   if (!wav_name_ok (name))
+      return httpd_resp_send_err (req, HTTPD_400_BAD_REQUEST, "Bad filename");
+   if (!b.sdmount)
+   {
+      httpd_resp_set_status (req, "503 Service Unavailable");
+      return httpd_resp_sendstr (req, "SD card not mounted");
+   }
+   if (mic_mode == MIC_RECORD || sdfile)
+   {                            // Avoid reading a file being written
+      httpd_resp_set_status (req, "503 Service Unavailable");
+      return httpd_resp_sendstr (req, "Recording - try again when stopped");
+   }
+   char *filename = NULL;
+   asprintf (&filename, "%s/%s", sd_dir, name);
+   FILE *i = filename ? fopen (filename, "rb") : NULL;
+   if (!i)
+   {
+      free (filename);
+      return httpd_resp_send_err (req, HTTPD_404_NOT_FOUND, "No such file");
+   }
+   struct stat s = { 0 };
+   if (fstat (fileno (i), &s))
+      s.st_size = 0;
+#define	WEB_BLOCK	4096
+   char *buf = mallocspi (WEB_BLOCK);
+   if (!buf)
+   {
+      fclose (i);
+      free (filename);
+      return httpd_resp_send_err (req, HTTPD_500_INTERNAL_SERVER_ERROR, "No memory");
+   }
+   httpd_resp_set_type (req, "audio/wav");
+   char cd[sizeof (name) + 32];
+   snprintf (cd, sizeof (cd), "attachment; filename=\"%s\"", name);
+   httpd_resp_set_hdr (req, "Content-Disposition", cd);
+   httpd_resp_set_hdr (req, "Cache-Control", "no-store");
+   ESP_LOGE (TAG, "Download %s %lld bytes", name, (long long) s.st_size);
+   esp_err_t e = ESP_OK;
+   size_t len;
+   while ((len = fread (buf, 1, WEB_BLOCK, i)) > 0)
+   {
+      if ((e = httpd_resp_send_chunk (req, buf, len)) != ESP_OK)
+         break;
+      idle = 0;
+   }
+   if (e == ESP_OK)
+      httpd_resp_send_chunk (req, NULL, 0);     // End of chunked response
+   free (buf);
+   fclose (i);
+   free (filename);
+   return e;
 }
 
 
+static esp_err_t
+web_root (httpd_req_t *req)
+{
+   idle = 0;
+   if (revk_link_down ())
+      return revk_web_settings (req);   // Direct to web set up
+   revk_web_head (req, "OpenMic");
+   revk_web_send (req, "<h1>%s</h1>", *hostname ? hostname : revk_app);
+
+   if (sdcmd.set)
+      revk_web_send (req, "<form action=/files method=get><input type=submit value=\"Recordings (WAV)\"></form>");
+
+   const char *er = NULL;
+   jo_t j = revk_web_query (req);
+   if (j)
+   {
+      if (jo_find (j, "tone") || jo_find (j, "dtmf") || jo_find (j, "oa"))
+      {
+         if (tones)
+            er = "Wait until finished";
+         else
+            tones = jo_strdup (j);
+      }
+      if (jo_find (j, "morse") || jo_find (j, "ud"))
+      {
+         if (morsemessage)
+            er = "Wait until finished";
+         else
+            morsemessage = jo_strdup (j);
+      }
+      jo_free (&j);
+   }
+   if (spklrc.set)
+      revk_web_send (req,
+                     "<form method=post><table><tr><td>Morse</td><td><input autofocus name=morse size=80></td></tr><tr><td>DTMF</td><td><input name=tone></td></tr></table><input type=submit value=Send></form>");
+   if (er)
+      revk_web_send (req, "<p>%s</p>", er);
+   if (wifilock && b.sdpresent)
+      revk_web_send (req, "<hr><p>For security reasons, settings are disabled whilst the SD card is inserted</p>");
+   if (b.overrun)
+      revk_web_send (req, "<p>Recording overrun - use faster SD card</p>");
+   return revk_web_foot (req, 0, 1, NULL);
+}
+
+SemaphoreHandle_t sd_mutex = NULL;
 
 void usb_off (void);
 void usb_on (void);
@@ -525,7 +846,7 @@ sd_mount (void)
    if (b.sdmount || card)
       return;
    esp_vfs_fat_sdmmc_mount_config_t mount_config = {
-      .format_if_mount_failed = b.doformat,
+      .format_if_mount_failed = 1,
       .max_files = 2,
       .allocation_unit_size = 16 * 1024,
       .disk_status_check_enable = 1,
@@ -573,9 +894,8 @@ sd_mount (void)
 void
 sd_unmount (void)
 {
-   xSemaphoreTake(sd_mutex, portMAX_DELAY);
-   window_length = 0;
-   if (!b.sdmount) { xSemaphoreGive(sd_mutex); return; }
+   if (!b.sdmount)
+      return;
    jo_t j = jo_object_alloc ();
    jo_string (j, "action", cardstatus = "Unmounted");
    revk_info ("SD", &j);
@@ -583,7 +903,6 @@ sd_unmount (void)
    card = NULL;
    sdmmc_host_deinit ();
    b.sdmount = 0;
-   xSemaphoreGive(sd_mutex);
    b.status = 1;
 }
 
@@ -592,7 +911,7 @@ usb_mount (tinyusb_msc_event_t *event)
 {
    b.sdmount = (event->mount_changed_data.is_mounted ? 1 : 0);
    cardstatus = (b.sdmount ? "USB release" : "USB active");
-   if (!b.sdmount && b.micon)
+   if (!b.sdmount && b.micstarted)
    {
       b.micon = 0;
       b.status = 1;
@@ -633,7 +952,7 @@ usb_on (void)
       .card = card,
       .callback_mount_changed = usb_mount,
       .mount_config = {
-                       .format_if_mount_failed = false,
+                       .format_if_mount_failed = 1,
                        .max_files = 2,
                        .allocation_unit_size = 16 * 1024,
                        .disk_status_check_enable = 1,
@@ -669,18 +988,11 @@ sd_task (void *arg)
    uint32_t filesize = 0;       // End of file writebytes
    uint32_t filesync = 0;       // Sync next writebytes
    uint64_t writetime = 0;      // Total us writing
-   int64_t unsynced_start_us = -1;
    char *filename = NULL;
    while (!b.die)
    {
-      if (atomic_load (&shutdown_requested) && mic_mode != MIC_RECORD && !sdfile)
-      {
-         atomic_store (&sd_shutdown_ready, true);
-         break;
-      }
-      int capture = atomic_load (&recording_capture);
       sdrgb = (sdfile ? 'G' : !b.sdpresent ? 'K' : b.sdmount ? 'Y' : 'B');
-      if (!sdfile && (capture == CAPTURE_RUNNING || (capture == CAPTURE_DRAINING && sdin != sdout)))
+      if (mic_mode == MIC_RECORD && !sdfile)
       {                         // Start file
          filesize = sdrectime * micfreq * micchannels * micbytes;
          filesync = sdsynctime * micfreq * micchannels * micbytes;
@@ -723,11 +1035,10 @@ sd_task (void *arg)
             closedir (dir);
          }
          fileno++;
-         int64_t start_us = esp_timer_get_time ();
-         time_t now = time (NULL);
+         time_t now = time (0);
          struct tm t;
-         bool clock_valid = now >= 1577836800 && localtime_r (&now, &t);
-         if (clock_valid)
+         localtime_r (&now, &t);
+         if (t.tm_year >= 100)
             asprintf (&filename, "%s/%04d-%04d%02d%02dT%02d%02d%02d.WAV", sd_dir, fileno, t.tm_year + 1900, t.tm_mon + 1,
                       t.tm_mday, t.tm_hour, t.tm_min, t.tm_sec);
          else
@@ -738,20 +1049,12 @@ sd_task (void *arg)
          if (!filename)
          {
             ESP_LOGE (TAG, "no memory for the recording name, retrying");
-            if (capture == CAPTURE_DRAINING)
-               sdout = sdin;
             usleep (1000000);
             continue;
          }
          FILE *o = fopen (filename, "w+");
          if (!o)
-         {
             ESP_LOGE (TAG, "Failed to open file %s", filename);
-            free (filename);
-            filename = NULL;
-            if (capture == CAPTURE_DRAINING)
-               sdout = sdin;
-         }
          else
          {
             ESP_LOGE (TAG, "Recording opened %s sync %lu max %lu", filename, filesync, filesize);
@@ -789,7 +1092,6 @@ sd_task (void *arg)
             sdfile = o;
             writetime = 0;
             writebytes = 0;
-            unsynced_start_us = clock_valid ? -1 : start_us;
             /* Publish the new segment: its number, start time and an empty byte count, so
              * the phone's timer restarts with the file rather than continuing
              * across a size-limit rollover. rec_seg goes last, because it is what
@@ -803,19 +1105,7 @@ sd_task (void *arg)
             rec_seg = fileno;
          }
       }
-      if (sdfile)
-      {
-         while (sdin != sdout && (!filesize || writebytes < filesize))
-         {
-            uint64_t a = esp_timer_get_time ();
-            fwrite (micaudio[sdout], micsamples * micchannels * micbytes, 1, sdfile);
-            writetime += esp_timer_get_time () - a;
-            writebytes += micsamples * micchannels * micbytes;
-            rec_bytes = writebytes;
-            sdout = (sdout + 1) % MICQUEUE;
-         }
-      }
-      if (sdfile && (capture == CAPTURE_DRAINING || writebytes >= filesize || writebytes >= filesync))
+      if (sdfile && (mic_mode != MIC_RECORD || writebytes >= filesize || writebytes >= filesync))
       {                         // End file
          // Rewind and set size
          fclose (sdfile);
@@ -830,7 +1120,7 @@ sd_task (void *arg)
             len += 36;
             fseek (sdfile, 4, SEEK_SET);
             fwrite (&len, 4, 1, sdfile);
-            if (capture == CAPTURE_RUNNING && writebytes < filesize)
+            if (mic_mode == MIC_RECORD && writebytes < filesize)
             {                   // Just a sync
                fseek (sdfile, 0, SEEK_END);
                ESP_LOGE (TAG, "Sync %s at %lu", filename, writebytes);
@@ -838,20 +1128,7 @@ sd_task (void *arg)
             } else
             {                   // File close
                ESP_LOGE (TAG, "Recording closed %s at %lu", filename, writebytes);
-               int close_result = fclose (sdfile);
-               if (!close_result && unsynced_start_us >= 0)
-               {
-                  struct timeval wall;
-                  if (!gettimeofday (&wall, NULL) && wall.tv_sec >= 1577836800)
-                  {
-                     int64_t elapsed_us = esp_timer_get_time () - unsynced_start_us;
-                     time_t start = wall.tv_sec - (elapsed_us + 999999 - wall.tv_usec) / 1000000;
-                     struct utimbuf times = {.actime = start, .modtime = start};
-                     // FatFs exposes modification time through utime().
-                     if (utime (filename, &times))
-                        ESP_LOGW (TAG, "Unable to correct recording timestamp for %s: %s", filename, strerror (errno));
-                  }
-               }
+               fclose (sdfile);
                sdfile = NULL;
                /* Nothing is open any more: report zero so the phone stops
                 * showing a timer between segments. */
@@ -887,8 +1164,24 @@ sd_task (void *arg)
             }
          }
       }
-      if (capture == CAPTURE_DRAINING && !sdfile && sdin == sdout)
-         atomic_store (&recording_capture, CAPTURE_IDLE);
+      if (sdfile && sdin != sdout)
+      {                         // Write data
+         while (sdin != sdout)
+         {
+            uint64_t a = esp_timer_get_time ();
+            fwrite (micaudio[sdout], micsamples * micchannels * micbytes, 1, sdfile);
+            writetime += esp_timer_get_time () - a;
+            writebytes += micsamples * micchannels * micbytes;
+            rec_bytes = writebytes;
+            sdout = (sdout + 1) % MICQUEUE;
+         }
+      }
+      if (atomic_load (&poweroff_pending))
+      {
+         if (mic_mode != MIC_RECORD && !sdfile)
+            atomic_store (&sd_ready_to_poweroff, true);
+      } else
+         ble_file_poll ();
       usleep (10000);
    }
    vTaskDelete (NULL);
@@ -930,6 +1223,214 @@ ir_callback (uint8_t coding, uint16_t lead0, uint16_t lead1, uint8_t len, uint8_
    }
 }
 
+long long uploaded = 0,
+   uploadtotal = 0;
+
+void
+do_upload (void)
+{
+   DIR *dir = opendir (sd_dir);
+   struct dirent *entry;
+   char *filename = NULL;
+   struct stat s = { 0 };
+   int files = 0;
+   if (!dir)
+      return;
+   uploadtotal = 0;
+   while ((entry = readdir (dir)))
+      if (entry->d_type == DT_REG)
+      {
+         if (!isdigit ((int) *(unsigned char *) (entry->d_name)))
+            continue;
+         const char *e = strrchr (entry->d_name, '.');
+         if (!e || strcasecmp (e, ".wav"))
+            continue;
+         for (e = entry->d_name; *e && isdigit ((int) *(unsigned char *) e); e++);
+         if (*e != '-')
+            continue;
+         asprintf (&filename, "%s/%s", sd_dir, entry->d_name);
+         if (!stat (filename, &s) && s.st_size)
+         {
+            uploadtotal += s.st_size;
+            files++;
+         }
+         free (filename);
+      }
+   closedir (dir);
+   ESP_LOGE (TAG, "Upload %d file%s, %lld bytes", files, files == 1 ? "" : "s", uploadtotal);
+
+   while (1)
+   {
+      dir = opendir (sd_dir);
+      if (!dir)
+         break;
+      char *oldest = NULL;
+      while ((entry = readdir (dir)))
+         if (entry->d_type == DT_REG)
+         {
+            if (!isdigit ((int) *(unsigned char *) (entry->d_name)))
+               continue;
+            const char *e = strrchr (entry->d_name, '.');
+            if (!e || strcasecmp (e, ".wav"))
+               continue;
+            for (e = entry->d_name; *e && isdigit ((int) *(unsigned char *) e); e++);
+            if (*e != '-')
+               continue;
+            if (!oldest || atoi (entry->d_name) < atoi (oldest))
+            {
+               free (oldest);
+               oldest = strdup (entry->d_name);
+            }
+         }
+      if (oldest)
+      {
+         asprintf (&filename, "%s/%s", sd_dir, oldest);
+         free (oldest);
+      }
+      closedir (dir);
+      if (!oldest)
+         break;
+      if (stat (filename, &s))
+      {
+         free (filename);
+         break;
+      }
+      if (!s.st_size)
+      {
+         ESP_LOGE (TAG, "Empty file %s", filename);
+         unlink (filename);
+         free (filename);
+         continue;
+      }
+      int response = 0;
+      FILE *i = fopen (filename, "r");
+      if (!i)
+      {
+         ESP_LOGE (TAG, "Cannot open %s", filename);
+         free (filename);
+         break;
+      }
+      ESP_LOGE (TAG, "Upload %s, %lu bytes", filename, s.st_size);
+      char *u;
+      asprintf (&u, "%s?%s-%s", sdupload, hostname, filename + sizeof (sd_dir));
+      for (char *p = u + strlen (sdupload) + 1; *p; p++)
+         if (!is_alnum (*p) && *p != '.')
+            *p = '-';
+      esp_http_client_config_t config = {
+         .url = u,
+         .crt_bundle_attach = esp_crt_bundle_attach,
+         .method = HTTP_METHOD_POST,
+      };
+#define	BLOCK	2048
+      uint8_t lastpercent = 255;
+      char *buf = mallocspi (BLOCK);
+      if (buf)
+      {
+         esp_http_client_handle_t client = esp_http_client_init (&config);
+         if (client)
+         {
+            esp_http_client_set_header (client, "Content-Type", "audio/wav");
+            if (!esp_http_client_open (client, s.st_size))
+            {
+               int len;
+               uint32_t total = 0;
+               uint64_t t = 0;
+               while (1)
+               {
+                  uint64_t a = esp_timer_get_time ();
+                  len = fread (buf, 1, BLOCK, i);
+                  t += esp_timer_get_time () - a;
+                  if (len <= 0)
+                     break;
+                  total += len;
+                  uploaded += len;
+                  esp_http_client_write (client, buf, len);
+                  uint8_t percent = uploaded * 100 / uploadtotal;
+                  if (percent != lastpercent)
+                  {
+                     lastpercent = percent;
+                     ESP_LOGE (TAG, "Upload %d%%", percent);
+                     int l = (int) (100 - percent) * rgbleds * 256 / 100;
+                     if (l < 64)
+                        l = 64;
+                     for (int i = 0; i < rgbleds; i++)
+                     {
+                        revk_led (led_status, i, l < 256 ? l : 255, revk_rgb (i & 1 ? 'O' : 'B'));
+                        if (l < 256)
+                           l = 0;
+                        else
+                           l -= 256;
+                     }
+                     led_send ();
+                  }
+               }
+               esp_http_client_fetch_headers (client);
+               esp_http_client_flush_response (client, &len);
+               response = esp_http_client_get_status_code (client);
+               esp_http_client_close (client);
+               if (t)
+                  ESP_LOGE (TAG, "Sent %lu bytes, SD access: %llums (%llukB/sec) %s", total, t / 1000ULL,
+                            total * 1000ULL / t, filename);
+            }
+            esp_http_client_cleanup (client);
+         }
+      }
+      free (u);
+      free (buf);
+#undef	BLOCK
+      if (response / 100 == 2)
+      {
+         char *new = strdup (filename);
+         for (char *e = new; *e; e++)
+            if (*e == '-')
+            {
+               *e = '_';
+               break;
+            }
+         if (rename (filename, new))
+         {
+            free (filename);
+            free (new);
+            break;
+         }
+         ESP_LOGI (TAG, "Rename %s %s", filename, new);
+         free (new);
+      }
+      fclose (i);
+      free (filename);
+      if (response / 100 != 2)
+         break;
+   }
+}
+
+/* Each capture block covers MICMS. Downmix and average into 10 ms, 8 kHz
+ * frames for ESP-SR's WebRTC VAD without changing the WAV format. */
+static unsigned
+speech_frames_in_block (vad_handle_t vad, const uint8_t *pcm)
+{
+   int16_t frame[80];
+   unsigned speech_frames = 0;
+   const unsigned count = 8 * MICMS;
+   for (unsigned n = 0; n < count; n++)
+   {
+      unsigned first = n * micsamples / count;
+      unsigned end = (n + 1) * micsamples / count;
+      if (end == first)
+         end++;
+      int32_t sum = 0;
+      for (unsigned i = first; i < end; i++)
+         for (unsigned c = 0; c < micchannels; c++)
+         {
+            const uint8_t *sample = pcm + (i * micchannels + c) * micbytes + micbytes - 2;
+            sum += (int16_t) (sample[0] | ((uint16_t) sample[1] << 8));
+         }
+      frame[n % 80] = sum / (int32_t) ((end - first) * micchannels);
+      if (n % 80 == 79 && vad_process_with_trigger (vad, frame) == VAD_SPEECH)
+         speech_frames++;
+   }
+   return speech_frames;
+}
+
 void
 mic_task (void *arg)
 {
@@ -965,6 +1466,8 @@ mic_task (void *arg)
             char c = 'K';
             if (mic_mode == MIC_RECORD)
                c = (dark ? 'K' : rgbdim ? 'b' : 'B');
+            else if (mic_mode == MIC_SIP)
+               c = (sip_mode == SIP_IC || sip_mode == SIP_OG) ? 'G' : 'R';
             if (b.charging && tick < 5)
                c = tolower (c); // Charging so blink
             revk_led (led_status, 0, 255, revk_blinker ());
@@ -1014,15 +1517,26 @@ mic_task (void *arg)
          jo_int (j, "clock", micclock.num);
       return j;
    }
+   vad_handle_t vad = vad_create_with_param (VAD_MODE_3, 8000, 10, 30, 10);
+   if (!vad)
+      ESP_LOGE (TAG, "VAD unavailable; manual recording remains available");
+   bool wait_for_quiet = false;
    while (!b.die)
    {                            // Loop here as we restart for SIP on/off
+      if (atomic_load (&poweroff_pending))
+      {
+         usleep (10000);
+         continue;
+      }
       mic_mode_t mode = mic_mode;
       if (!mode)
       {
-         xSemaphoreTake (sd_mutex, portMAX_DELAY);
-         if (b.micon && b.sdpresent && !atomic_load (&shutdown_requested))
-            mic_mode = mode = MIC_RECORD;
-         xSemaphoreGive (sd_mutex);
+         if (sip_mode > SIP_REGISTERED)
+            mode = MIC_SIP;
+         else if (b.micon && b.sdpresent)
+            mode = MIC_RECORD;
+         else if (vad && !sdfile && !rec_seg)
+            mode = MIC_LISTEN;
       }
       if (!mode)
       {
@@ -1030,6 +1544,7 @@ mic_task (void *arg)
          usleep (100000);
          continue;
       }
+      mic_mode = mode;
       ESP_LOGE (TAG, "Mic mode %d", mode);
       revk_disable_upgrade ();
       esp_err_t err;
@@ -1043,25 +1558,48 @@ mic_task (void *arg)
          beep = 1000 / MICMS + 1;
       uint8_t gain = micgain;
       uint8_t rawbytes = (micws.set ? gain ? 4 : 3 : 2);        // No WS means PDM (16 bit) - override if changing gain
-      if (mode == MIC_RECORD)
+      if (mode == MIC_SIP)
+      {
+         micfreq = SIP_RATE;
+         micchannels = 1;
+         micbytes = 2;
+         micsamples = SIP_BYTES;
+         beep = 0;
+      } else if (mode == MIC_RECORD || mode == MIC_LISTEN)
       {
          micfreq = micrate;
          micchannels = (micstereo ? 2 : 1);
          micbytes = (micws.set && !gain ? 3 : 2);
          micsamples = micfreq * MICMS / 1000;
-
+         if (!OPENMIC_ENDURANCE_TEST && wifirecord && !b.miconha && !transfer_ap_running)
+         {
+            /* Suspend the radio for the duration of the recording without
+             * touching wifi.start, so it can be restored afterwards only if
+             * the user actually wanted it on. */
+            revk_disable_wifi ();
+            wifi_running = 0;
+         }
       } else if (mode == MIC_TEST)
       {                         // Test if mics work
-         micfreq = 8000;
+         micfreq = micws.set ? 44100 : 8000;
          micchannels = 2;
          micbytes = 2;
          rawbytes = 4;
          gain = 10;             // Fixed levels for testing
          micsamples = 512;
       }
+      bool automatic = false;
+      unsigned quiet_ms = 0;
+      unsigned speech_blocks = 0;
+      unsigned history_blocks = 0;
+      if (mode == MIC_LISTEN)
+      {
+         beep = 0;
+         vad_reset_trigger (vad);
+      }
       if (!gain)
          gain = 1;
-      if (micbeep)
+      if (micbeep && mode != MIC_LISTEN)
       {
          led ('G', 0);          // Allow clean LED start
          usleep (500000);
@@ -1097,6 +1635,8 @@ mic_task (void *arg)
          };
          if (b.sharedi2s)
             cfg.gpio_cfg.dout = spkdata.num;    // Shared
+         cfg.slot_cfg.slot_bit_width = I2S_SLOT_BIT_WIDTH_32BIT;
+         cfg.slot_cfg.ws_width = 32;
          cfg.slot_cfg.slot_mask = (micchannels == 2 ? I2S_STD_SLOT_BOTH : micright ? I2S_STD_SLOT_RIGHT : I2S_STD_SLOT_LEFT);
          if (rawbytes == 3)
             cfg.clk_cfg.mclk_multiple = 384;
@@ -1128,7 +1668,6 @@ mic_task (void *arg)
          ESP_LOGE (TAG, "Mic I2S failed");
          jo_t j = e (err, "Failed init I2S");
          revk_error ("i2s", &j);
-         mic_mode = MIC_IDLE;
          vTaskDelete (NULL);
          return;
       }
@@ -1137,16 +1676,25 @@ mic_task (void *arg)
                 micchannels, rawbytes * 8, micfreq, micchannels, micbytes * 8);
       if (!beep)
          led ('C', 0);
-      if (mode == MIC_RECORD)
-         atomic_store (&recording_capture, CAPTURE_RUNNING);
-      while (!b.die && mic_mode && (mode != MIC_RECORD || b.micon))
+      while (!b.die && mic_mode)
       {
          if (beep)
             led (dark ? 'K' : rgbdim ? 'l' : 'G', --beep);
          size_t n = 0;
          i2s_channel_read (mic_handle, raw ? : micaudio[sdin], micchannels * rawbytes * micsamples, &n, MICMS * 2);
+         if (atomic_load (&poweroff_pending))
+         {
+            b.micon = 0;
+            while (mode == MIC_RECORD && sdfile && b.sdmount && sdin != sdout)
+               usleep (1000);
+            mic_mode = MIC_IDLE;
+            break;
+         }
          if (n < micchannels * rawbytes * micsamples)
             continue;
+         if (mode == MIC_RECORD || mode == MIC_LISTEN)
+            atomic_store (&sound_db, micws.set ? ics43434_db_spl (raw ? raw : micaudio[sdin], micsamples,
+                                                              micchannels, rawbytes, micfreq) : -1);
          if (raw)
          {                      // Process to 16 bits
             if (rawbytes != 4 || micbytes != 2)
@@ -1165,6 +1713,64 @@ mic_task (void *arg)
                else if (v < -32768)
                   v = -32768;
                *o++ = v;
+            }
+         }
+         if (mode == MIC_LISTEN || automatic)
+         {
+            if (!b.sdpresent || !b.sdmount)
+            {
+               speech_blocks = history_blocks = 0;
+               if (automatic)
+               {
+                  b.micon = 0;
+                  mic_mode = MIC_IDLE;
+               }
+               continue;
+            }
+            int level = atomic_load (&sound_db);
+            bool check_voice = automatic || !micws.set || level >= atomic_load (&vad_db);
+            unsigned frames = check_voice ? speech_frames_in_block (vad, micaudio[sdin]) : 0;
+            if (!check_voice)
+               vad_reset_trigger (vad);
+            bool speech = frames != 0;
+            if (!speech)
+               wait_for_quiet = false;
+            if (mode == MIC_LISTEN)
+            {
+               // Require a majority of voiced frames in three successive 100 ms blocks.
+               speech_blocks = frames >= 7 && !wait_for_quiet && !b.press ? speech_blocks + 1 : 0;
+               if (!b.micon && speech_blocks < 3)
+               {
+                  // Keep two preceding blocks to include the beginning of the utterance.
+                  sdin = (sdin + 1) % MICQUEUE;
+                  sdout = sdin;
+                  if (history_blocks < 2)
+                     history_blocks++;
+                  continue;
+               }
+            }
+            if (mode == MIC_LISTEN)
+            {
+               automatic = !b.micon;
+               if (automatic)
+               {
+                  sdout = (sdin + MICQUEUE - history_blocks) % MICQUEUE;
+                  b.miconha = b.micstarted = 0;
+                  b.micon = 1;
+               }
+               mode = mic_mode = MIC_RECORD;
+               b.status = 1;
+            }
+            if (automatic)
+            {
+               quiet_ms = speech ? 0 : quiet_ms + MICMS;
+               if (!b.micon)
+                  wait_for_quiet = true;
+               else if (quiet_ms >= 10000)
+               {
+                  b.micon = 0;
+                  b.status = 1;
+               }
             }
          }
          switch (mode)
@@ -1192,7 +1798,6 @@ mic_task (void *arg)
                 * value of 500 sat inside that range, so a quiet room reported
                 * a fault on a microphone that records perfectly well. 300 is
                 * still far above the zero an absent microphone produces. */
-               atomic_store(&mic_levels, ((unsigned)l << 16) | (unsigned)r);
                if (l > 300)
                   b.micokl = 1; // Level based on using 4->2 with gain set for test mode
                if (r > 300)
@@ -1218,8 +1823,27 @@ mic_task (void *arg)
                mic_mode = MIC_IDLE;     // End test
             }
             break;
+         case MIC_SIP:
+            if (sip_mode <= SIP_REGISTERED)
+               mic_mode = MIC_IDLE;     // End SIP
+            else if (sip_mode == SIP_IC || sip_mode == SIP_OG)
+            {
+               int16_t *i = (void *) micaudio[sdin];
+               uint8_t *o = (void *) micaudio[sdin];
+               for (int s = 0; s < micsamples; s++)
+                  *o++ = sip_pcm13_to_rtp[(*i++) / 8 + 4096];
+               sip_audio (micsamples, (void *) micaudio[sdin]);
+            }
+            break;
          case MIC_RECORD:      // These are not as fast as SIP, so do LED
-            if (b.micon)
+            if (!b.micon)
+            {
+               wait_for_quiet = !automatic || quiet_ms < 10000;
+               while (!b.die && sdfile && b.sdmount && sdin != sdout)
+                  usleep (1000);
+               mic_mode = MIC_IDLE;
+            }
+            else
             {
                if (beep)
                {
@@ -1253,24 +1877,25 @@ mic_task (void *arg)
          default:
          }
       }
+      atomic_store (&sound_db, -1);
       i2s_channel_disable (mic_handle);
-      if (mode == MIC_RECORD)
-      {
-         /* Keep the buffers alive until the SD task has drained the final
-          * audio blocks and closed the WAV. */
-         atomic_store (&recording_capture, CAPTURE_DRAINING);
-         while (atomic_load (&recording_capture) != CAPTURE_IDLE && !b.die)
-            usleep (10000);
-         mic_mode = MIC_IDLE;
-      }
       free (raw);
       for (int i = 0; i < MICQUEUE; i++)
          free (micaudio[i]);
       i2s_del_channel (mic_handle);
       revk_enable_upgrade ();
-
+      if (!OPENMIC_ENDURANCE_TEST && !transfer_ap_selected && wifirecord && wifistart && (!wifiusb || b.vbus))
+      {
+         /* Restore the radio only if the user wanted WiFi on to begin with;
+          * starting it here for someone who deliberately turned it off would
+          * undo their choice every time they finished a recording. */
+         revk_enable_wifi ();
+         wifi_running = 1;
+      }
       ESP_LOGE (TAG, "Mic stopped");
    }
+   if (vad)
+      vad_destroy (vad);
    led ('K', 0);
    vTaskDelete (NULL);
 }
@@ -1287,7 +1912,9 @@ spk_task (void *arg)
       const char *morsep = NULL;
       const char *tonep = NULL;
       spk_mode_t mode = SPK_IDLE;
-      if (morsemessage || tones)
+      if (sip_mode > SIP_REGISTERED)
+         mode = SPK_SIP;
+      else if (morsemessage || tones)
          mode = SPK_TONE;
       // TODO WAV mode
       if (!mode)
@@ -1375,6 +2002,13 @@ spk_task (void *arg)
          if (p > SIP_RATE / 4)
             return tablesin (SIP_RATE / 2 - p);
          return sip_sin4_8k[p];
+      }
+      if (mode == SPK_SIP)
+      {
+         level1 = 50;           // Ring beeps
+         freq1 = 1000;
+         on = SIP_RATE / 3;
+         off = SIP_RATE / 10;
       }
       if (mode == SPK_TONE)
       {
@@ -1513,6 +2147,38 @@ spk_task (void *arg)
                i2s_channel_write (spk_handle, samples, spkbytes * spkchannels * spksamples, &l, SPKMS * 2);
             }
             break;
+         case SPK_SIP:
+            if (sip_mode <= SIP_REGISTERED)
+               mode = SIP_IDLE;
+            else if (sip_mode == SIP_IC_ALERT)
+            {
+               // TODO this is continuous, needs cycling as normal ringing tone
+               for (int i = 0; i < spksamples; i++)
+               {
+                  if (on)
+                  {
+                     on--;
+                     samples[i] = tablesin (phase1) * (int) level1 / 100 / 2;
+                     phase1 += freq1;
+                     if (phase1 >= SIP_RATE)
+                        phase1 -= SIP_RATE;
+                     continue;
+                  }
+                  if (off)
+                  {
+                     off--;
+                     samples[i] = 0;
+                     if (!off)
+                     {
+                        freq1 = 3000 - freq1;
+                        on = off = SIP_RATE / 10;
+                     }
+                  }
+               }
+               size_t l = 0;
+               i2s_channel_write (spk_handle, samples, spkbytes * spkchannels * spksamples, &l, 100);
+            }
+            break;
          default:
          }
       }
@@ -1543,7 +2209,7 @@ chg_task (void *p)
    adc_oneshot_unit_handle_t adc_handle;
    adc_channel_t adc_channel = 0;
    adc_cali_handle_t adc_cali_handle = NULL;
-   if (adc.set)
+   if (!OPENMIC_ENDURANCE_TEST && adc.set)
    {
       adc_unit_t adc_unit = 0;
       adc_oneshot_io_to_channel (adc.num, &adc_unit, &adc_channel);
@@ -1581,8 +2247,6 @@ chg_task (void *p)
    uint8_t tick = 0;
    while (!b.die)
    {
-      if (atomic_load(&sd_test_state) == SD_PENDING)
-         atomic_store(&sd_test_state, verify_test_file());
       charge = (charge << 1) | revk_gpio_get (chg);
       uint8_t v = (sdcd.set ? revk_gpio_get (sdcd) : 1);
       if (v != b.sdpresent)
@@ -1593,7 +2257,18 @@ chg_task (void *p)
             sd_mount ();        // Initial mount (and format if needed, etc).
             usb_on ();          /// Switch to USB is usbmsc
          }
-
+         if (wifilock)
+         {
+            if (v)
+            {
+               revk_disable_ap ();
+               revk_disable_settings ();
+            } else
+            {
+               revk_enable_ap ();
+               revk_enable_settings ();
+            }
+         }
          b.status = 1;
       }
       v = revk_gpio_get (vbus);
@@ -1602,16 +2277,32 @@ chg_task (void *p)
          b.vbus = v;
          if (v && b.sdpresent)
          {
-
+            if (micstart && !b.micon && (b.micokl || b.micokr))
+            {                   // Start record on power
+               b.micstarted = 1;
+               b.micon = 1;
+               b.miconha = 0;
+               b.status = 1;
+            }
             if (sdusb)
                usb_on ();
          }
          if (!v && b.sdpresent)
          {
-
+            if (b.micstarted && b.micon)
+            {                   // Started on power, so stop on no power
+               b.micon = 0;
+               b.status = 1;
+            }
             sd_mount ();
          }
-
+         if (!OPENMIC_ENDURANCE_TEST && wifiusb)
+         {
+            if (v)
+               revk_enable_wifi ();
+            else
+               revk_disable_wifi ();
+         }
          b.status = 1;
       }
       v = ((b.vbus && charge == 255) ? 1 : 0);
@@ -1629,9 +2320,9 @@ chg_task (void *p)
       }
       if (b.vbus && charge && charge != 255)
          voltage = NAN;         // No bat
-      else if (adc.set && isnan (voltage))
+      else if (!OPENMIC_ENDURANCE_TEST && adc.set && isnan (voltage))
          tick = 0;
-      if (adc.set && !tick)
+      if (!OPENMIC_ENDURANCE_TEST && adc.set && !tick)
       {
          tick = 10;
          /* The battery is measured through a 3:1 divider, so ADC noise is
@@ -1666,83 +2357,83 @@ chg_task (void *p)
       tick--;
    }
    voltage = NAN;
-   adc_oneshot_del_unit (adc_handle);
+   if (!OPENMIC_ENDURANCE_TEST && adc.set)
+      adc_oneshot_del_unit (adc_handle);
    vTaskDelete (NULL);
 }
 
-static void set_recording(bool enabled)
+void
+sip_debug (uint8_t rx, struct sockaddr_storage *addr, const char *message)
 {
-   /* Let any in-flight card read finish before granting the recorder ownership. */
-   xSemaphoreTake(sd_mutex, portMAX_DELAY);
-   if (enabled && (b.die || atomic_load (&shutdown_requested) || !sd_writer ||
-                   !b.sdpresent || !b.sdmount || b.usbmsc))
-      ESP_LOGW(TAG, "Recording unavailable: card is missing or busy");
-   else if (b.micon != enabled) {
-      if (enabled) window_length = 0;
-      b.micon = enabled;
-      b.status = 1;
-   }
-   xSemaphoreGive(sd_mutex);
+   ESP_LOG_BUFFER_HEX_LEVEL (rx ? "Rx" : "Tx", addr, sizeof (*addr), ESP_LOG_ERROR);
+   ESP_LOGE (rx ? "Rx" : "Tx", "%s", message);
+   // TODO log to MQTT
 }
 
-static void request_shutdown (void)
+void
+sip_callback (sip_state_t state, uint8_t len, const uint8_t *data)
 {
-   set_recording (false);
-   atomic_store (&shutdown_requested, true);
-#ifdef CONFIG_BT_NIMBLE_ENABLED
-   openmic_ble_shutdown ();
-#endif
-}
-
-static void
-tf_boot_pins (void)
-{
-   ESP_LOGI (TAG, "TF pins after NVS load (-1 = unused): CMD=%d CLK=%d DAT0=%d DAT1=%d DAT2=%d DAT3=%d CD=%d",
-             sdcmd.set ? sdcmd.num : -1, sdclk.set ? sdclk.num : -1,
-             sddat0.set ? sddat0.num : -1, sddat1.set ? sddat1.num : -1,
-             sddat2.set ? sddat2.num : -1, sddat3.set ? sddat3.num : -1, sdcd.set ? sdcd.num : -1);
-   if (!sdcmd.set || sdcmd.num != 14)
-      return;
-
-   // RevK stores GPIO settings as a uint16_t containing the pin and its flags.
-   sdcmd.num = 40;
-   uint16_t encoded;
-   _Static_assert (sizeof encoded == sizeof sdcmd, "Unexpected RevK GPIO layout");
-   memcpy (&encoded, &sdcmd, sizeof encoded);
-   const char *ns = *CONFIG_REVK_SETTINGS_NVS ? CONFIG_REVK_SETTINGS_NVS : esp_app_get_description ()->project_name;
-   nvs_handle_t handle;
-   esp_err_t err = nvs_open (ns, NVS_READWRITE, &handle);
-   if (err == ESP_OK)
+   if (sip_mode != state)
    {
-      err = nvs_set_u16 (handle, "sdcmd", encoded);
-      if (err == ESP_OK)
-         err = nvs_commit (handle);
-      nvs_close (handle);
+      sip_mode = state;
+      ESP_LOGE (TAG, "SIP state %d", state);
+      if (state == SIP_IC_ALERT)
+      {
+         if ((spk_mode && spk_mode != SPK_SIP) || (mic_mode && mic_mode != MIC_SIP))
+         {
+            ESP_LOGE (TAG, "Busy %d/%d", spk_mode, mic_mode);
+            sip_hangup ();
+         } else if (!button.set || !spklrc.set)
+         {
+            ESP_LOGE (TAG, "Answer");
+            sip_answer ();
+         }
+      }
    }
-   if (err == ESP_OK)
-      ESP_LOGI (TAG, "TF CMD migrated in NVS: GPIO14 -> GPIO40");
-   else
-      ESP_LOGE (TAG, "TF CMD using GPIO40 this boot; NVS update failed: %s", esp_err_to_name (err));
+   if (data && len == SIP_BYTES && spk_mode == SPK_SIP && (state == SIP_IC || state == SIP_OG || state == SIP_OG_ALERT))
+   {
+      int16_t samples[SIP_BYTES];
+      for (int i = 0; i < SIP_BYTES; i++)
+         samples[i] = sip_rtp_to_pcm13[data[i]] * 8;
+      size_t l = 0;
+      i2s_channel_write (spk_handle, samples, SIP_BYTES * 2, &l, 100);
+   }
 }
 
 void
 app_main ()
 {
    //ESP_LOGE (TAG, "Started");
-   revk_boot (NULL);
-   tf_boot_pins ();
-   /* Recorder uses RevK board settings and GPIO helpers. Its network startup
-    * also launches STA, SNTP and OTA maintenance, so only start local services. */
-#ifdef CONFIG_REVK_BLINK_LIB
-   revk_blink_init ();
-#endif
-   sd_mutex = xSemaphoreCreateMutex();
-   configASSERT(sd_mutex);
+   revk_boot (&app_callback);
+   if (OPENMIC_ENDURANCE_TEST)
+   {
+      revk_disable_ap ();
+      revk_disable_wifi ();
+   }
+   revk_start ();
+
+   /* In normal mode revk_start() brings the WiFi stack up. The saved preference decides
+    * whether it stays up: the factory default is off, and the BLE WIFI_ON and
+    * WIFI_OFF commands keep this setting in step with what the user last asked
+    * for, which is what makes it survive a power cycle. */
+   wifi_running = !OPENMIC_ENDURANCE_TEST && wifistart;
+   if (!wifistart)
+      revk_disable_wifi ();
 
 #ifdef CONFIG_BT_NIMBLE_ENABLED
+   nvs_handle_t settings;
+   if (nvs_open ("sound", NVS_READONLY, &settings) == ESP_OK)
+   {
+      uint8_t saved;
+      if (nvs_get_u8 (settings, "vad_db", &saved) == ESP_OK && saved >= 30 && saved <= 100)
+         atomic_store (&vad_db, saved);
+      nvs_close (settings);
+   }
    openmic_ble_init ();
 #endif
 
+   sd_mutex = xSemaphoreCreateBinary ();
+   xSemaphoreGive (sd_mutex);
    slot.clk = sdclk.num;
    slot.cmd = sdcmd.num;
    slot.d0 = sddat0.num;
@@ -1758,26 +2449,56 @@ app_main ()
    //if (slot.width == 4) slot.flags |= SDMMC_SLOT_FLAG_UHS1;
    if (micws.num == spklrc.num && micclock.num == spkbclk.num)
       b.sharedi2s = 1;
-   revk_gpio_output (rgbpwr, 1);        // Power on LED
-   if (rgbstatus[0].set)
+   if (!OPENMIC_ENDURANCE_TEST)
+   {
+      httpd_config_t config = HTTPD_DEFAULT_CONFIG ();     // When updating the code below, make sure this is enough
+      config.max_uri_handlers = 4 + revk_num_web_handlers ();
+      /* Without LRU purge a stale connection blocks every new request, and the page
+       * then times out while ping still answers - the symptom of a hotspot that
+       * looks dead. The socket count is left at its default on purpose: lwIP has
+       * ten sockets in total and the server needs one more for listening, so asking
+       * for more than the default makes httpd_start fail and leaves no server at
+       * all, which looks exactly like the problem this was meant to fix. */
+      config.lru_purge_enable = true;
+      esp_err_t web_err = httpd_start (&webserver, &config);
+      if (web_err)
+         ESP_LOGE (TAG, "web server failed: %s", esp_err_to_name (web_err));
+      else
+      {
+         ESP_LOGI (TAG, "web server listening on port %d, %d uri slots", config.server_port,
+                   config.max_uri_handlers);
+         revk_web_settings_add (webserver);
+         register_get_uri ("/", web_root);
+         register_post_uri ("/", web_root);
+
+         register_get_uri ("/files", web_files);
+         register_get_uri ("/files/download", web_file_download);
+         /* Anything else lands here, which is where the connectivity probes are
+          * turned into a redirect so the phone offers the page. */
+         httpd_register_err_handler (webserver, HTTPD_404_NOT_FOUND, web_not_found);
+
+      }
+   }
+   revk_gpio_output (rgbpwr, !OPENMIC_ENDURANCE_TEST);
+   if (!OPENMIC_ENDURANCE_TEST && rgbstatus[0].set)
    {
       const char *e = led_strip (&led_status, rgbstatus[0], rgbstatus[1], rgbleds ? : 1, 3, LED_GRB);
       if (e)
          ESP_LOGE (TAG, "Status LED fail %s", e);
    }
-   if (rgbsd.set)
+   if (!OPENMIC_ENDURANCE_TEST && rgbsd.set)
    {
       const char *e = led_strip (&led_sd, rgbsd, rgbsd, 1, 3, LED_GRB);
       if (e)
          ESP_LOGE (TAG, "SD LED fail %s", e);
    }
-   if (rgblr.set)
+   if (!OPENMIC_ENDURANCE_TEST && rgblr.set)
    {
       const char *e = led_strip (&led_lr, rgblr, rgblr, 2, 3, LED_GRB);
       if (e)
          ESP_LOGE (TAG, "LR LED fail %s", e);
    }
-   if (led_status || led_sd || led_lr)
+   if (!OPENMIC_ENDURANCE_TEST)
    {
       const char *e = led_send ();
       if (e)
@@ -1785,49 +2506,56 @@ app_main ()
    }
 
    // Tasks
-   if (spklrc.set && spkbclk.set && spkdata.set)
+   if (!OPENMIC_ENDURANCE_TEST && spklrc.set && spkbclk.set && spkdata.set)
       revk_task ("spk", spk_task, NULL, 8);
    if (micdata.set && micclock.set)
       revk_task ("mic", mic_task, NULL, 8);
-   if (sdcmd.set && sddat0.set && sdclk.set)
-      sd_writer = revk_task ("sd", sd_task, NULL, 16);
+   bool sd_task_running = sdcmd.set && sddat0.set && sdclk.set && revk_task ("sd", sd_task, NULL, 16);
    if (chg.set)
       revk_task ("chg", &chg_task, NULL, 4);
-   if (irgpio.set)
+   if (!OPENMIC_ENDURANCE_TEST && irgpio.set)
       ir_start (irgpio, ir_callback);
+   if (!OPENMIC_ENDURANCE_TEST && *siphost)
+      sip_register (siphost, sipuser, sippass, sip_callback, sipdebug ? sip_debug : NULL);
    // Buttons and LEDs
    revk_gpio_input (button);
    b.press = 15;
-   bool press_stopped_recording = false;
+   bool stopped_on_press = false;
+   uint8_t usb = 1;
+   uint8_t tick = 0;
    while (!b.die)
    {
-      if (atomic_load (&shutdown_requested))
+      if (tick++ >= 10)
       {
-         if (mic_mode != MIC_RECORD && (!sd_writer || atomic_load (&sd_shutdown_ready)))
-            b.die = 1;
-         else
-            usleep (10000);
-         continue;
+         tick = 0;
+         if (revk_shutting_down (NULL))
+         {
+            if (b.micon)
+            {
+               b.micon = 0;
+               b.status = 1;
+            } else
+               b.die = 1;
+         }
       }
       usleep (100000);
+      uint32_t up = uptime ();
 
 #ifdef CONFIG_BT_NIMBLE_ENABLED
-      int ap = openmic_ble_take_ap_request();
-      if (ap == 1) {
-         esp_err_t err = recorder_ap_start();
-         if (err != ESP_OK) ESP_LOGE(TAG, "AP start failed: %s", esp_err_to_name(err));
-      } else if (ap == 0) recorder_ap_stop();
       openmic_ble_status_t ble_status = {
-         .ap_running = recorder_ap_running(),
          .recording = b.micon,
          .sd_present = b.sdpresent,
          .sd_mounted = b.sdmount,
          .battery_mv = isfinite (voltage) ? (int) voltage : 0,
+         .sound_db = atomic_load (&sound_db),
+         .vad_db = atomic_load (&vad_db),
          .mic_tested = b.mictested,
          .mic_l_ok = b.micokl,
          .mic_r_ok = b.micokr,
          .charging = b.charging,
          .usb_power = b.vbus,
+         .wifi_running = wifi_running,
+         .ap_running = transfer_ap_running,
          /* Elapsed time is derived from uptime rather than tracked with a
           * counter, so it stays right across clock changes and does not need a
           * timer of its own. A segment number of zero means no file is open. */
@@ -1837,23 +2565,125 @@ app_main ()
          .record_file = rec_name,
       };
       openmic_ble_status_update (&ble_status);
-      int request = openmic_ble_take_record_request();
       /* The phone is the best clock available: it is normally network synced,
-       * and unlike NTP it works with no WiFi at all. Apply any clock update
-       * sent before REC_ON before handing the request to the recorder. */
+       * and unlike NTP it works with no WiFi at all. */
       uint32_t ble_time;
       if (openmic_ble_time_pending (&ble_time))
       {
          struct timeval tv = {.tv_sec = ble_time };
          if (!settimeofday (&tv, NULL))
-            ESP_LOGI (TAG, "Time set from phone");
-         else
-            ESP_LOGW (TAG, "Unable to set time from phone: %s", strerror (errno));
+            ESP_LOGE (TAG, "Time set from phone");
       }
-      if (request >= 0) {
-         set_recording(request != 0);
-         ESP_LOGI(TAG, "BLE REC_%s: recording=%u mounted=%u", request ? "ON" : "OFF",
-                  (unsigned)b.micon, (unsigned)b.sdmount);
+#if !OPENMIC_ENDURANCE_TEST
+      /* Save before processing WIFI_ON, including when both arrived during
+       * the same loop. Flat internal names update individual settings;
+       * a nested wifi object resets every omitted member to its default. */
+      {
+         char ssid[33];
+         char pass[64];
+         if (openmic_ble_wifi_credentials (ssid, sizeof (ssid), pass, sizeof (pass)))
+         {
+            if (!*ssid)
+               ESP_LOGE (TAG, "WiFi credentials refused: empty SSID");
+            else
+            {
+               jo_t j = jo_object_alloc ();
+               jo_string (j, "wifissid", ssid);
+               jo_string (j, "wifipass", pass);
+               if (openmic_store_settings (j))
+               {
+                  wifi_credentials_changed = true;
+                  ESP_LOGE (TAG, "WiFi credentials saved over BLE; waiting for WIFI_ON");
+               }
+            }
+         }
+      }
+      if (openmic_ble_wifi_on_requested ())
+      {
+         if (transfer_ap_selected)
+         {
+            revk_transfer_ap (false);
+            transfer_ap_running = false;
+            transfer_ap_selected = false;
+         }
+         jo_t j = jo_object_alloc ();
+         jo_bool (j, "wifistart", 1);
+         if (openmic_store_settings (j))
+         {
+            /* A running driver still has the previous credentials. Reload it
+             * only on an explicit connect request, never while saving. */
+            if (wifi_credentials_changed)
+               revk_disable_wifi ();
+            revk_enable_wifi ();
+            wifi_credentials_changed = false;
+            wifi_running = 1;
+         }
+      }
+      if (openmic_ble_wifi_off_requested ())
+      {
+         if (transfer_ap_running)
+         {
+            revk_transfer_ap (false);
+            transfer_ap_running = false;
+         }
+         jo_t j = jo_object_alloc ();
+         jo_bool (j, "wifistart", 0);
+         if (openmic_store_settings (j))
+         {
+            wifi_running = 0;
+            revk_disable_wifi ();
+         }
+      }
+      if (openmic_ble_ap_on_requested ())
+      {
+         /* The automatic AP only starts when joining a network fails, which
+          * never happens while the radio is deliberately off. revk_enable_ap()
+          * would only clear a flag that is already clear, so start it here. */
+         ESP_LOGE (TAG, "AP requested over BLE");
+         transfer_ap_selected = true;
+         esp_err_t err = revk_transfer_ap (true);
+         transfer_ap_running = err == ESP_OK;
+         wifi_running = transfer_ap_running;
+         if (err) ESP_LOGE (TAG, "Transfer AP failed: %s", esp_err_to_name (err));
+      }
+      if (openmic_ble_ap_off_requested ())
+      {
+         ESP_LOGE (TAG, "AP off requested over BLE");
+         esp_err_t err = revk_transfer_ap (false);
+         if (!err) transfer_ap_running = wifi_running = false;
+         else ESP_LOGE (TAG, "Transfer AP stop failed: %s", esp_err_to_name (err));
+      }
+#endif
+      if (openmic_ble_record_start_requested ())
+      {
+         /* Check card presence and mount separately: a card can be inserted
+          * yet fail to mount, and starting on presence alone would open a file
+          * that cannot be written. */
+         if (!b.sdpresent)
+            ESP_LOGE (TAG, "BLE record: no card");
+         else if (!b.sdmount)
+            ESP_LOGE (TAG, "BLE record: not mounted");
+         else if (!b.micon)
+         {
+            /* micstarted is deliberately cleared so the USB VBUS and mount
+             * paths, which only stop recordings they started themselves, leave
+             * this one alone. */
+            b.micstarted = 0;
+            b.miconha = 0;      // WiFi is disabled while recording, as for button start
+            b.micon = 1;
+            b.status = 1;
+            ESP_LOGE (TAG, "BLE record start");
+         }
+      }
+      if (openmic_ble_record_stop_requested ())
+      {
+         if (b.micon)
+         {
+            b.micon = 0;
+            b.miconha = 0;
+            b.status = 1;
+            ESP_LOGE (TAG, "BLE record stop");
+         }
       }
 #endif
 
@@ -1862,28 +2692,64 @@ app_main ()
          b.status = 0;
          revk_command ("status", NULL);
       }
-      if (button.set && revk_gpio_get (button))
+      if (!OPENMIC_ENDURANCE_TEST && button.set && autooff && !spk_mode && !mic_mode && (!usb || !autousb))
+      {                         // Idle
+         if (!idle)
+            idle = up + autooff;
+         else if (idle < up)
+            b.die = 1;
+      } else
+         idle = 0;
+#ifdef CONFIG_REVK_HALIB
+      if (b.ha)
+         send_ha_config ();
+#endif
+      if (revk_gpio_get (button))
       {                         // Pressed
          if (b.press < 15)
             b.press++;
+         if (b.press == 5 && sip_mode == SIP_IC_ALERT)
+            sip_hangup ();
          if (b.press == 14)
          {
-            request_shutdown ();
-            continue;
+            atomic_store (&poweroff_pending, true);
+            b.micon = 0;
+            while (sd_task_running && !atomic_load (&sd_ready_to_poweroff))
+               usleep (10000);
+            b.die = 1;
+            break;
          }
          if (b.press == 1 && b.micon)
-         {                      // Only a fresh press stops a recording started remotely
-            set_recording(false);
-            press_stopped_recording = true;
+         {                      // Stop recording
+            b.micon = 0;
+            b.miconha = 0;
+            b.status = 1;
+            stopped_on_press = true;
          }
       } else if (b.press)
       {                         // Released
-         if (b.press < 15 && !press_stopped_recording)
+         if (b.press < 15 && !stopped_on_press)
          {
-            if (!b.micon) set_recording(true);
+            if (sip_mode == SIP_IC_ALERT)
+               sip_answer ();
+            else if (sip_mode == SIP_IC || sip_mode == SIP_OG || sip_mode == SIP_OG_ALERT)
+               sip_hangup ();
+            else if ((!card || b.press >= 10) && *sipoutgoing)
+               sip_call (NULL, sipoutgoing, strchr (sipoutgoing, '@') ? NULL : siphost, sipuser, sippass);
+            else if (!b.micon && !b.sdpresent)
+               ESP_LOGE (TAG, "No card");
+            else if (!b.micon && !b.sdmount)
+               ESP_LOGE (TAG, "Not mounted");
+            else if (!b.micon)
+            {
+               b.micstarted = 0;
+               b.micon = 1;
+               b.miconha = 0;
+               b.status = 1;
+            }
          }
+         stopped_on_press = false;
          b.press = 0;
-         press_stopped_recording = false;
       }
    }
    usb_off ();
@@ -1905,10 +2771,14 @@ app_main ()
          led_send ();
          sleep (1);
       }
+   } else if (!OPENMIC_ENDURANCE_TEST && *sdupload && b.sdpresent && !revk_shutting_down (NULL))
+   {                            // Upload
+      revk_enable_wifi ();
+      revk_wait_wifi (10);
+      do_upload ();
    }
    sd_unmount ();
 
-   recorder_ap_stop();
    revk_pre_shutdown ();
    sleep (1);                   // Allow tasks to end
    // Go dark
@@ -1922,12 +2792,12 @@ app_main ()
       while (revk_gpio_get (button))
          usleep (100000);       // release
    }
-   if (vbus.set && revk_gpio_get (vbus))
+   if (!atomic_load (&poweroff_pending) && vbus.set && revk_gpio_get (vbus))
    {
       ESP_LOGE (TAG, "Wait USB");
       while (revk_gpio_get (vbus))
       {
-         if (button.set && revk_gpio_get (button))
+         if (revk_gpio_get (button))
             esp_restart ();
          usleep (10000);
       }

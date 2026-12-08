@@ -1,10 +1,10 @@
+/* OpenMic BLE control and idle recording transfer service. */
+
 #include "ble.h"
-#include "board_test.h"
-#include "driver/usb_serial_jtag.h"
 #include "revk.h"
 
 #include "esp_log.h"
-#include <stdatomic.h>
+#include "esp_netif.h"
 #include "esp_timer.h"
 #include "host/ble_hs.h"
 #include "host/util/util.h"
@@ -22,11 +22,23 @@ void ble_store_config_init (void);
 
 #define OPENMIC_BLE_SVC_UUID      0xFFF0
 #define OPENMIC_BLE_CHR_STATUS    0xFFF1
-#define OPENMIC_BLE_CHR_FILE   0xFFF5
+#define OPENMIC_BLE_CHR_WIFI_IP   0xFFF2
 #define OPENMIC_BLE_CHR_COMMAND   0xFFF3
 #define OPENMIC_BLE_CHR_TIME      0xFFF4
 
+/* Status JSON buffer. The document is built with snprintf, which truncates
+ * silently, and a truncated document is not parseable JSON at all - so this
+ * must stay comfortably above the longest possible status string. Worst case
+ * today is about 140 bytes ("UNMOUNTED" plus a full IPv4 address plus both
+ * booleans); the MTU is negotiated at 256, so a payload of this size is safe
+ * to notify. */
+/* Grown from 192 to fit the recording progress fields: the file name alone can
+ * be 24 characters, and the three numbers add roughly 70 more. */
 #define OPENMIC_BLE_STATUS_MAX    320
+#define OPENMIC_BLE_IP_MAX        24
+/* Large enough for "WIFI_SET:" plus a 32 byte SSID, a comma and a 63 byte
+ * password, which is the longest command this service accepts. The negotiated
+ * MTU is 256, so there is room to spare. */
 #define OPENMIC_BLE_COMMAND_MAX   128
 #define OPENMIC_BLE_NAME_MAX      24
 /* Legacy advertising packet is 31 bytes: 3 for flags, 4 for the 16-bit UUID
@@ -51,42 +63,74 @@ void ble_store_config_init (void);
 static const char TAG[] = "OpenMicBLE";
 
 static uint16_t status_handle;
-static uint16_t file_handle;
+static uint16_t wifi_ip_handle;
 static uint16_t command_handle;
 static uint16_t time_handle;
+static uint16_t file_handle;
+static portMUX_TYPE file_lock = portMUX_INITIALIZER_UNLOCKED;
+static uint8_t file_request[OPENMIC_FILE_REQUEST_MAX];
+static size_t file_request_len;
+static uint8_t file_response[OPENMIC_FILE_RESPONSE_MAX] = {6};
+static size_t file_response_len = 1;
+
+bool openmic_ble_file_request (uint8_t *request, size_t *length)
+{
+   portENTER_CRITICAL (&file_lock);
+   *length = file_request_len;
+   memcpy (request, file_request, *length);
+   file_request_len = 0;
+   portEXIT_CRITICAL (&file_lock);
+   return *length != 0;
+}
+
+void openmic_ble_file_response (const uint8_t *response, size_t length)
+{
+   portENTER_CRITICAL (&file_lock);
+   /* Ignore a response to a superseded request or disconnected peer. */
+   if (length >= 3 && response[1] == file_response[1] && response[2] == file_response[2]
+       && file_response_len == 3 && file_response[0] == 6)
+   {
+      memcpy (file_response, response, length);
+      file_response_len = length;
+   }
+   portEXIT_CRITICAL (&file_lock);
+}
 static uint16_t connection = BLE_HS_CONN_HANDLE_NONE;
 static uint8_t own_addr_type;
 static esp_timer_handle_t adv_timer;
-static atomic_bool adv_retry_running;
-static atomic_bool ble_stopping;
-static bool ble_host_started;
 static uint8_t adv_attempts;
 /* Which interval the current advertising instance uses, so a retry resumes the
  * same phase instead of dropping a device that had already settled back to
  * fast advertising. */
 static bool adv_slow;
-static atomic_int ap_request = ATOMIC_VAR_INIT(-1);
-int openmic_ble_take_ap_request(void) { return atomic_exchange(&ap_request, -1); }
-static atomic_int record_request = ATOMIC_VAR_INIT(-1);
+static volatile bool wifi_on_requested;
+static volatile bool wifi_off_requested;
+static volatile bool record_start_requested;
+static volatile bool record_stop_requested;
+static volatile bool ap_on_requested;
+static volatile bool ap_off_requested;
+static volatile bool wifi_credentials_pending;
+static char pending_ssid[33];
+static char pending_pass[64];
 
-/* The app task consumes the latest phone time in Unix seconds UTC. Zero means
- * there is no pending time, so consuming one update cannot clear a newer one. */
-static _Atomic uint32_t time_set_value;
+/* Wall clock written by the phone, in Unix seconds UTC. Handed over with a flag
+ * rather than applied from the GATT callback: settimeofday() belongs on the
+ * application side, and the callback runs on the NimBLE host task. */
+static volatile bool time_set_requested;
+static volatile uint32_t time_set_value;
 
-/* Recording transitions bypass the progress throttle. */
-static atomic_bool status_subscribed;
-static atomic_bool status_sync_requested;
-static char selected_file[81];
-static uint8_t file_reply[480] = {3};
-static size_t reply_length = 1;
+/* Notifications are only sent once the phone subscribed, and at most once a
+ * second: every notify is an ATT transaction on a link that shares the radio
+ * with WiFi, so a burst of them stalls the connection. */
+static bool status_subscribed;
+static bool wifi_ip_subscribed;
 static bool notify_pending;
-static bool notified_recording;
 static int64_t last_notify_us;
 
 static char status_value[OPENMIC_BLE_STATUS_MAX];
-static portMUX_TYPE status_lock = portMUX_INITIALIZER_UNLOCKED;
 static int battery_filtered;
 static int battery_reported;
+static char wifi_ip_value[OPENMIC_BLE_IP_MAX];
 static char command_value[OPENMIC_BLE_COMMAND_MAX];
 
 static int openmic_ble_gap_event (struct ble_gap_event *event, void *arg);
@@ -106,10 +150,10 @@ static const struct ble_gatt_svc_def openmic_ble_svcs[] = {
             .val_handle = &status_handle,
          },
          {
-            .uuid = BLE_UUID16_DECLARE (OPENMIC_BLE_CHR_FILE),
+            .uuid = BLE_UUID16_DECLARE (OPENMIC_BLE_CHR_WIFI_IP),
             .access_cb = openmic_ble_access,
-            .flags = BLE_GATT_CHR_F_READ | BLE_GATT_CHR_F_WRITE,
-            .val_handle = &file_handle,
+            .flags = BLE_GATT_CHR_F_READ | BLE_GATT_CHR_F_NOTIFY,
+            .val_handle = &wifi_ip_handle,
          },
          {
             .uuid = BLE_UUID16_DECLARE (OPENMIC_BLE_CHR_COMMAND),
@@ -125,6 +169,12 @@ static const struct ble_gatt_svc_def openmic_ble_svcs[] = {
             .access_cb = openmic_ble_access,
             .flags = BLE_GATT_CHR_F_WRITE,
             .val_handle = &time_handle,
+         },
+         {
+            .uuid = BLE_UUID16_DECLARE (0xFFF5),
+            .access_cb = openmic_ble_access,
+            .flags = BLE_GATT_CHR_F_READ | BLE_GATT_CHR_F_WRITE,
+            .val_handle = &file_handle,
          },
          {
             0,
@@ -165,17 +215,14 @@ static void openmic_ble_advertise (bool slow);
 static void
 openmic_ble_adv_retry (void *arg)
 {
-   atomic_store (&adv_retry_running, true);
-   if (!atomic_load (&ble_stopping) && connection == BLE_HS_CONN_HANDLE_NONE)
-      openmic_ble_advertise (adv_slow);
-   atomic_store (&adv_retry_running, false);
+   if (connection != BLE_HS_CONN_HANDLE_NONE)
+      return;                   /* Connected meanwhile, nothing to advertise */
+   openmic_ble_advertise (adv_slow);
 }
 
 static void
 openmic_ble_advertise (bool slow)
 {
-   if (atomic_load (&ble_stopping))
-      return;
    struct ble_gap_adv_params adv_params = { 0 };
    struct ble_hs_adv_fields fields = { 0 };
    char name[OPENMIC_BLE_NAME_MAX];
@@ -224,8 +271,6 @@ openmic_ble_advertise (bool slow)
       rc = 0;                   /* Already advertising is the wanted state */
    if (rc)
    {
-      if (atomic_load (&ble_stopping))
-         return;
       ESP_LOGE (TAG, "advertise failed rc=%d", rc);
       /* Without advertising the device can never be found, and no later event
        * will try again: with no advertisement there is no connection, and the
@@ -262,20 +307,21 @@ openmic_ble_gap_event (struct ble_gap_event *event, void *arg)
       if (!event->connect.status)
       {
          connection = event->connect.conn_handle;
-         // Negotiate larger link-layer packets for the existing ATT replies.
-         int rc = ble_gap_set_data_len(connection, 251, 2120);
-         if (rc) ESP_LOGD(TAG, "data length request rc=%d", rc);
          ESP_LOGI (TAG, "connected");
       } else
          connection = BLE_HS_CONN_HANDLE_NONE;
       return 0;
 
    case BLE_GAP_EVENT_DISCONNECT:
+      portENTER_CRITICAL (&file_lock);
+      file_request_len = 0;
+      file_response_len = 1;
+      file_response[0] = 6;
+      portEXIT_CRITICAL (&file_lock);
       connection = BLE_HS_CONN_HANDLE_NONE;
       status_subscribed = false;
-      selected_file[0] = 0;
-      file_reply[0] = 3;
-      reply_length = 1;
+      wifi_ip_subscribed = false;
+      notify_pending = false;
       ESP_LOGI (TAG, "disconnected rc=%d", event->disconnect.reason);
       /* Fast again: the phone rescans within a second or two of losing the
        * link, so this is exactly when quick advertising helps. */
@@ -302,11 +348,15 @@ openmic_ble_gap_event (struct ble_gap_event *event, void *arg)
 
    case BLE_GAP_EVENT_SUBSCRIBE:
       if (event->subscribe.attr_handle == status_handle)
-      {
          status_subscribed = event->subscribe.cur_notify;
-         if (event->subscribe.cur_notify)
-            status_sync_requested = true;
-      }
+      else if (event->subscribe.attr_handle == wifi_ip_handle)
+         wifi_ip_subscribed = event->subscribe.cur_notify;
+      ESP_LOGI (TAG, "subscribe handle=%d status=%d ip=%d", event->subscribe.attr_handle,
+                status_subscribed, wifi_ip_subscribed);
+      /* The phone may subscribe before the next status change, so send what we
+       * have now instead of leaving it waiting for one. */
+      notify_pending = true;
+      last_notify_us = 0;
       return 0;
 
    default:
@@ -321,22 +371,48 @@ openmic_ble_access (uint16_t conn_handle, uint16_t attr_handle,
    const ble_uuid_t *uuid = ctxt->chr->uuid;
    int rc;
 
+   if (attr_handle == file_handle)
+   {
+      if (ctxt->op == BLE_GATT_ACCESS_OP_WRITE_CHR)
+      {
+         uint8_t request[OPENMIC_FILE_REQUEST_MAX];
+         uint16_t length = OS_MBUF_PKTLEN (ctxt->om);
+         if (length < 7 || length > sizeof (request))
+            return BLE_ATT_ERR_INVALID_ATTR_VALUE_LEN;
+         if (ble_hs_mbuf_to_flat (ctxt->om, request, sizeof (request), &length))
+            return BLE_ATT_ERR_UNLIKELY;
+         portENTER_CRITICAL (&file_lock);
+         memcpy (file_request, request, length);
+         file_request_len = length;
+         file_response[0] = 6;  /* sd_task has not processed this request yet */
+         file_response[1] = request[1];
+         file_response[2] = request[2];
+         file_response_len = 3;
+         portEXIT_CRITICAL (&file_lock);
+         return 0;
+      }
+      if (ctxt->op == BLE_GATT_ACCESS_OP_READ_CHR)
+      {
+         uint8_t response[OPENMIC_FILE_RESPONSE_MAX];
+         size_t length;
+         portENTER_CRITICAL (&file_lock);
+         length = file_response_len;
+         memcpy (response, file_response, length);
+         portEXIT_CRITICAL (&file_lock);
+         return os_mbuf_append (ctxt->om, response, length) ? BLE_ATT_ERR_INSUFFICIENT_RES : 0;
+      }
+   }
+
    if (ctxt->op == BLE_GATT_ACCESS_OP_READ_CHR)
    {
       if (attr_handle == status_handle)
       {
-         char snapshot[OPENMIC_BLE_STATUS_MAX];
-         portENTER_CRITICAL(&status_lock);
-         strcpy(snapshot, status_value);
-         portEXIT_CRITICAL(&status_lock);
-         rc = os_mbuf_append(ctxt->om, snapshot, strlen(snapshot));
+         rc = os_mbuf_append (ctxt->om, status_value, strlen (status_value));
          return rc ? BLE_ATT_ERR_INSUFFICIENT_RES : 0;
       }
-      if (attr_handle == file_handle)
+      if (attr_handle == wifi_ip_handle)
       {
-         uint8_t busy = 2;
-         rc = recorder_files_idle() ? os_mbuf_append(ctxt->om, file_reply, reply_length)
-                                    : os_mbuf_append(ctxt->om, &busy, 1);
+         rc = os_mbuf_append (ctxt->om, wifi_ip_value, strlen (wifi_ip_value));
          return rc ? BLE_ATT_ERR_INSUFFICIENT_RES : 0;
       }
       if (attr_handle == command_handle)
@@ -344,20 +420,6 @@ openmic_ble_access (uint16_t conn_handle, uint16_t attr_handle,
          rc = os_mbuf_append (ctxt->om, command_value, strlen (command_value));
          return rc ? BLE_ATT_ERR_INSUFFICIENT_RES : 0;
       }
-   }
-
-   if (ctxt->op == BLE_GATT_ACCESS_OP_WRITE_CHR && attr_handle == file_handle) {
-      uint8_t request[5];
-      uint16_t length;
-      if (OS_MBUF_PKTLEN(ctxt->om) != sizeof(request) ||
-          ble_hs_mbuf_to_flat(ctxt->om, request, sizeof(request), &length))
-         return BLE_ATT_ERR_INVALID_ATTR_VALUE_LEN;
-      uint32_t arg;
-      memcpy(&arg, request + 1, sizeof(arg));
-      size_t capacity = ble_att_mtu(conn_handle) - 2;
-      if (capacity > sizeof(file_reply)) capacity = sizeof(file_reply);
-      reply_length = recorder_file_request(request[0], arg, selected_file, file_reply, capacity);
-      return 0;
    }
 
    if (ctxt->op == BLE_GATT_ACCESS_OP_WRITE_CHR && attr_handle == command_handle)
@@ -371,39 +433,29 @@ openmic_ble_access (uint16_t conn_handle, uint16_t attr_handle,
          return BLE_ATT_ERR_UNLIKELY;
       command_value[length] = 0;
 
-      if (!strcmp(command_value, "SD_TEST") || !strcmp(command_value, "SD_RESULT"))
+      if (!strcasecmp (command_value, "WIFI_ON"))
       {
-         int start = !strcmp(command_value, "SD_TEST");
-         snprintf(command_value, sizeof(command_value), "SD:%s", recorder_sd_test(start));
-      } else if (!strcmp(command_value, "MIC_LEVEL"))
+         wifi_on_requested = true;
+         strcpy (command_value, "WIFI_ON");
+      } else if (!strcasecmp (command_value, "WIFI_OFF"))
       {
-         unsigned levels = recorder_mic_levels();
-         if (levels == UINT32_MAX) strcpy(command_value, "MIC:NO_SAMPLE");
-         else snprintf(command_value, sizeof(command_value), "MIC:%u,%u", levels >> 16, levels & 65535);
-      } else if (!strncmp(command_value, "ECHO:", 5))
+         wifi_off_requested = true;
+         strcpy (command_value, "WIFI_OFF");
+      } else if (!strncmp (command_value, "VAD_DB:", 7))
       {
-         /* The existing command characteristic transports text. */
-         if (length == 5 || memchr(command_value + 5, 0, length - 5))
+         char *end;
+         long level = strtol (command_value + 7, &end, 10);
+         if (*end || level < 30 || level > 100)
             return BLE_ATT_ERR_VALUE_NOT_ALLOWED;
-         /* FFF3 reads return the same printable test payload. */
-      } else if (!strncmp(command_value, "USB:", 4))
-      {
-         if (length != 12 || strspn(command_value + 4, "0123456789abcdefABCDEF") != 8)
-            return BLE_ATT_ERR_VALUE_NOT_ALLOWED;
-         bool connected = usb_serial_jtag_is_connected();
-         printf("OPENMIC_USB %s\n", command_value + 4);
-         fflush(stdout);
-         strcpy(command_value, connected ? "USB:HOST" : "USB:NO_HOST");
-      } else if (!strcmp(command_value, "AP_ON") || !strcmp(command_value, "AP_OFF"))
-      {
-         atomic_store(&ap_request, !strcmp(command_value, "AP_ON"));
+         if (!openmic_set_vad_db (level))
+            return BLE_ATT_ERR_UNLIKELY;
       } else if (!strcasecmp (command_value, "REC_ON"))
       {
-         atomic_store(&record_request, 1);
+         record_start_requested = true;
          strcpy (command_value, "REC_ON");
       } else if (!strcasecmp (command_value, "REC_OFF"))
       {
-         atomic_store(&record_request, 0);
+         record_stop_requested = true;
          strcpy (command_value, "REC_OFF");
       } else if (!strncasecmp (command_value, "TIME:", 5))
       {
@@ -411,18 +463,64 @@ openmic_ble_access (uint16_t conn_handle, uint16_t attr_handle,
           * the service table per device, so a phone that connected before that
           * characteristic existed never sees it and the clock is never set.
           * Accepting the same value here means the time can always be set
-          * through a characteristic every phone already knows about. */
-         const char *digits = command_value + 5;
-         unsigned long long seconds = strtoull (digits, NULL, 10);
-         if (strspn (digits, "0123456789") != (size_t) (length - 5) ||
-             seconds < 1577836800u || seconds > UINT32_MAX)
+          * through a characteristic every phone already knows about.
+          * "TIME:" plus ten digits is 15 characters, which is exactly what the
+          * 16 byte buffer holds. */
+         uint32_t seconds = (uint32_t) strtoul (command_value + 5, NULL, 10);
+         if (seconds < 1577836800u)
          {
             ESP_LOGW (TAG, "time rejected as implausible");
             command_value[0] = 0;
             return BLE_ATT_ERR_VALUE_NOT_ALLOWED;
          }
-         atomic_store (&time_set_value, (uint32_t) seconds);
+         time_set_value = seconds;
+         time_set_requested = true;
          strcpy (command_value, "TIME:OK");
+      } else if (!strcasecmp (command_value, "AP_ON"))
+      {
+         ap_on_requested = true;
+         strcpy (command_value, "AP_ON");
+      } else if (!strcasecmp (command_value, "AP_OFF"))
+      {
+         ap_off_requested = true;
+         strcpy (command_value, "AP_OFF");
+      } else if (!strncasecmp (command_value, "WIFI_SET:", 9))
+      {
+         /* "WIFI_SET:<ssid>,<password>". Carrying the credentials over BLE is
+          * what makes it possible to keep the radio off by default: without it
+          * a device that never joins a network could never be told which one
+          * to join.
+          *
+          * An empty password is allowed on purpose: open networks exist, and
+          * the comma is the only separator, so it also covers "WIFI_SET:ssid,". */
+         char *ssid = command_value + 9;
+         char *comma = strchr (ssid, ',');
+         /* Measure each field on its own before splitting the string: doing
+          * strlen(ssid) first counts the SSID, the comma and the password
+          * together, so a legal 12 character name with a 20 character password
+          * was rejected as too long. */
+         if (!comma || comma == ssid)
+         {
+            ESP_LOGW (TAG, "WIFI_SET rejected: missing name or separator");
+            command_value[0] = 0;
+            return BLE_ATT_ERR_VALUE_NOT_ALLOWED;
+         }
+         size_t ssid_len = (size_t) (comma - ssid);
+         size_t pass_len = strlen (comma + 1);
+         if (ssid_len > 32 || pass_len > 63)
+         {
+            ESP_LOGW (TAG, "WIFI_SET rejected: name %u, password %u", (unsigned) ssid_len,
+                      (unsigned) pass_len);
+            command_value[0] = 0;
+            return BLE_ATT_ERR_VALUE_NOT_ALLOWED;
+         }
+         *comma = 0;
+         strncpy (pending_ssid, ssid, sizeof (pending_ssid) - 1);
+         pending_ssid[sizeof (pending_ssid) - 1] = 0;
+         strncpy (pending_pass, comma + 1, sizeof (pending_pass) - 1);
+         pending_pass[sizeof (pending_pass) - 1] = 0;
+         wifi_credentials_pending = true;
+         strcpy (command_value, "WIFI_SET:OK");
       } else
       {
          /* Answer an unrecognised command with an ATT error instead of
@@ -456,7 +554,8 @@ openmic_ble_access (uint16_t conn_handle, uint16_t attr_handle,
          ESP_LOGW (TAG, "time rejected as implausible");
          return BLE_ATT_ERR_VALUE_NOT_ALLOWED;
       }
-      atomic_store (&time_set_value, seconds);
+      time_set_value = seconds;
+      time_set_requested = true;
       return 0;
    }
 
@@ -479,8 +578,8 @@ openmic_ble_gatt_register_cb (struct ble_gatt_register_ctxt *ctxt, void *arg)
                         BLE_UUID16_DECLARE (OPENMIC_BLE_CHR_STATUS)) == 0)
          status_handle = ctxt->chr.val_handle;
       else if (ble_uuid_cmp (ctxt->chr.chr_def->uuid,
-                             BLE_UUID16_DECLARE (OPENMIC_BLE_CHR_FILE)) == 0)
-         file_handle = ctxt->chr.val_handle;
+                             BLE_UUID16_DECLARE (OPENMIC_BLE_CHR_WIFI_IP)) == 0)
+         wifi_ip_handle = ctxt->chr.val_handle;
       else if (ble_uuid_cmp (ctxt->chr.chr_def->uuid,
                              BLE_UUID16_DECLARE (OPENMIC_BLE_CHR_COMMAND)) == 0)
          command_handle = ctxt->chr.val_handle;
@@ -525,6 +624,16 @@ openmic_ble_host_task (void *param)
 static void
 openmic_ble_refresh (const openmic_ble_status_t *status)
 {
+   char ip[OPENMIC_BLE_IP_MAX] = "";
+
+   esp_netif_t *netif = status->ap_running ? ap_netif : sta_netif;
+   if (netif && status->wifi_running)
+   {
+      esp_netif_ip_info_t info;
+      if (!esp_netif_get_ip_info (netif, &info) && info.ip.addr)
+         esp_ip4addr_ntoa (&info.ip, ip, sizeof (ip));
+   }
+
    int battery = status->battery_mv;
    /* The ADC reading swings by over a hundred millivolts between samples and
     * comes back as 0 whenever a sample is not finite. Smooth it, then only move
@@ -544,47 +653,52 @@ openmic_ble_refresh (const openmic_ble_status_t *status)
     * a microphone fault that does not exist. */
    const char *micl = !status->mic_tested ? "UNTESTED" : status->mic_l_ok ? "OK" : "FAIL";
    const char *micr = !status->mic_tested ? "UNTESTED" : status->mic_r_ok ? "OK" : "FAIL";
-   char next[OPENMIC_BLE_STATUS_MAX];
+   /* Three distinct states, because an empty IP alone cannot distinguish "the
+    * radio is off" from "the radio is up but has no address yet", and only the
+    * first one means the phone should send WIFI_ON. */
+   const char *wifi_state = !status->wifi_running ? "OFF" : ip[0] ? "ON" : "CONNECTING";
 
-   snprintf (next, sizeof (next),
-             "{\"ap\":%d,\"wifi\":\"%s\",\"record\":\"%s\",\"sdcard\":\"%s\",\"battery_mv\":%d,"
-             "\"mic_l\":\"%s\",\"mic_r\":\"%s\",\"charging\":%d,\"usb\":%d,"
-             "\"record_seg\":%lu,\"record_bytes\":%lu,\"record_sec\":%lu,\"record_file\":\"%s\"}",
-             status->ap_running, status->ap_running ? "192.168.4.1" : "", record, sdcard, battery, micl, micr,
-             status->charging ? 1 : 0, status->usb_power ? 1 : 0,
-             (unsigned long) status->record_seg, (unsigned long) status->record_bytes,
+   char old_status[OPENMIC_BLE_STATUS_MAX];
+   char old_ip[OPENMIC_BLE_IP_MAX];
+   strcpy (old_status, status_value);
+   strcpy (old_ip, wifi_ip_value);
+
+   snprintf (status_value, sizeof (status_value),
+             "{\"record\":\"%s\",\"sdcard\":\"%s\",\"wifi\":\"%s\",\"battery_mv\":%d,"
+             "\"mic_l\":\"%s\",\"mic_r\":\"%s\",\"charging\":%d,\"usb\":%d,\"wifi_state\":\"%s\","
+             "\"sound_db\":%d,\"vad_db\":%d,\"ap\":%d,\"record_seg\":%lu,\"record_bytes\":%lu,\"record_sec\":%lu,\"record_file\":\"%s\"}",
+             record, sdcard, ip, battery, micl, micr,
+             status->charging ? 1 : 0, status->usb_power ? 1 : 0, wifi_state,
+             status->sound_db, status->vad_db, status->ap_running, (unsigned long) status->record_seg, (unsigned long) status->record_bytes,
              (unsigned long) status->record_seconds, status->record_file ? status->record_file : "");
-   portENTER_CRITICAL(&status_lock);
-   bool changed = strcmp(next, status_value) != 0;
-   strcpy(status_value, next);
-   portEXIT_CRITICAL(&status_lock);
-   uint16_t conn = connection;
-   if (!status_subscribed || conn == BLE_HS_CONN_HANDLE_NONE)
-      return;
+   strncpy (wifi_ip_value, ip, sizeof (wifi_ip_value) - 1);
+   wifi_ip_value[sizeof (wifi_ip_value) - 1] = 0;
 
-   bool sync = atomic_exchange(&status_sync_requested, false);
-   if (sync) last_notify_us = 0;
-   if (changed || sync) notify_pending = true;
-   size_t length = strlen(next);
-   uint16_t mtu = ble_att_mtu(conn);
-   if (!notify_pending || mtu <= 3 || length > (size_t) (mtu - 3))
+   if (strcmp (old_status, status_value) || strcmp (old_ip, wifi_ip_value))
+      notify_pending = true;
+   if (!notify_pending || connection == BLE_HS_CONN_HANDLE_NONE)
       return;
 
    int64_t now = esp_timer_get_time ();
-   if (last_notify_us && notified_recording == status->recording && now - last_notify_us < 1000000)
-      return;
+   if (now - last_notify_us < 1000000)
+      return;                   // Coalesce, retried on the next 100 ms poll
    last_notify_us = now;
-
-   struct os_mbuf *om = ble_hs_mbuf_from_flat (next, length);
-   int rc = om ? ble_gatts_notify_custom (conn, status_handle, om) : BLE_HS_ENOMEM;
-   if (rc)
-   {
-      ESP_LOGW (TAG, "status notify failed rc=%d len=%d", rc, (int) length);
-      return;
-   }
-   notified_recording = status->recording;
    notify_pending = false;
 
+   if (status_subscribed)
+   {
+      struct os_mbuf *om = ble_hs_mbuf_from_flat (status_value, strlen (status_value));
+      int rc = om ? ble_gatts_notify_custom (connection, status_handle, om) : BLE_HS_ENOMEM;
+      if (rc)
+         ESP_LOGW (TAG, "status notify failed rc=%d len=%d", rc, (int) strlen (status_value));
+   }
+   if (wifi_ip_subscribed)
+   {
+      struct os_mbuf *om = ble_hs_mbuf_from_flat (wifi_ip_value, strlen (wifi_ip_value));
+      int rc = om ? ble_gatts_notify_custom (connection, wifi_ip_handle, om) : BLE_HS_ENOMEM;
+      if (rc)
+         ESP_LOGW (TAG, "ip notify failed rc=%d len=%d", rc, (int) strlen (wifi_ip_value));
+   }
 }
 
 void
@@ -639,28 +753,6 @@ openmic_ble_init (void)
    if (rc)
       ESP_LOGE (TAG, "advertise retry timer failed rc=%d", rc);
    nimble_port_freertos_init (openmic_ble_host_task);
-   ble_host_started = true;
-}
-
-void
-openmic_ble_shutdown (void)
-{
-   atomic_store (&ble_stopping, true);
-   if (!ble_host_started)
-      return;
-   while (atomic_load (&adv_retry_running))
-      vTaskDelay (1);
-   if (adv_timer)
-      esp_timer_stop (adv_timer);
-
-   /* The host stop cancels advertising and terminates active GAP connections
-    * before returning, so the phone sees a disconnect while USB still powers
-    * the recorder. The stop flag prevents GAP events from advertising again. */
-   int rc = nimble_port_stop ();
-   if (!rc)
-      rc = nimble_port_deinit ();
-   if (rc)
-      ESP_LOGW (TAG, "BLE shutdown failed rc=%d", rc);
 }
 
 void
@@ -671,20 +763,80 @@ openmic_ble_status_update (const openmic_ble_status_t *status)
    openmic_ble_refresh (status);
 }
 
-int
-openmic_ble_take_record_request(void)
+bool
+openmic_ble_wifi_on_requested (void)
 {
-   return atomic_exchange(&record_request, -1);
+   bool requested = wifi_on_requested;
+   wifi_on_requested = false;
+   return requested;
+}
+
+bool
+openmic_ble_wifi_off_requested (void)
+{
+   bool requested = wifi_off_requested;
+   wifi_off_requested = false;
+   return requested;
+}
+
+bool
+openmic_ble_record_start_requested (void)
+{
+   bool requested = record_start_requested;
+   record_start_requested = false;
+   return requested;
+}
+
+bool
+openmic_ble_record_stop_requested (void)
+{
+   bool requested = record_stop_requested;
+   record_stop_requested = false;
+   return requested;
 }
 
 bool
 openmic_ble_time_pending (uint32_t *utc_seconds)
 {
-   uint32_t seconds = atomic_exchange (&time_set_value, 0);
-   if (!seconds)
+   if (!time_set_requested)
       return false;
    if (utc_seconds)
-      *utc_seconds = seconds;
+      *utc_seconds = time_set_value;
+   time_set_requested = false;
    return true;
 }
 
+bool
+openmic_ble_ap_on_requested (void)
+{
+   bool requested = ap_on_requested;
+   ap_on_requested = false;
+   return requested;
+}
+
+bool
+openmic_ble_ap_off_requested (void)
+{
+   bool requested = ap_off_requested;
+   ap_off_requested = false;
+   return requested;
+}
+
+bool
+openmic_ble_wifi_credentials (char *ssid, size_t ssid_len, char *pass, size_t pass_len)
+{
+   if (!wifi_credentials_pending)
+      return false;
+   if (ssid && ssid_len)
+   {
+      strncpy (ssid, pending_ssid, ssid_len - 1);
+      ssid[ssid_len - 1] = 0;
+   }
+   if (pass && pass_len)
+   {
+      strncpy (pass, pending_pass, pass_len - 1);
+      pass[pass_len - 1] = 0;
+   }
+   wifi_credentials_pending = false;
+   return true;
+}
