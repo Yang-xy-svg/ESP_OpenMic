@@ -1,0 +1,206 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 0c9acaa..162b0af 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -13,15 +13,15 @@ if(EXISTS $ENV{IDF_PATH}/components/esp8266)
+ 	set(RECS nvs_flash app_update esp_http_client esp-tls esp_http_server esp8266 spi_flash)
+ endif()
+ 
+-if(EXISTS "../managed_components/espressif__mdns")
+-	list(APPEND RECS mdns)
++if(EXISTS "${PROJECT_DIR}/managed_components/espressif__mdns")
++	list(APPEND RECS espressif__mdns)
+ endif()
+ 
+-if(EXISTS "../managed_components/espressif__led_strip")
++if(EXISTS "${PROJECT_DIR}/managed_components/espressif__led_strip")
+ 	list(APPEND RECS led_strip)
+ endif()
+ 
+-if(EXISTS "../managed_components/espressif__ksz8851snl")
++if(EXISTS "${PROJECT_DIR}/managed_components/espressif__ksz8851snl")
+ 	list(APPEND RECS espressif__ksz8851snl esp_eth esp_driver_ledc)
+ endif()
+ 
+diff --git a/include/revk.h b/include/revk.h
+index 2b00c5f..d7132c0 100644
+--- a/include/revk.h
++++ b/include/revk.h
+@@ -42,7 +42,7 @@
+ #include "driver/spi_master.h"
+ 
+ #ifndef  CONFIG_REVK_OLD_SETTINGS
+-#include "../../main/settings.h"
++#include "../../../main/settings.h"
+ #endif
+ 
+ #ifdef  CONFIG_REVK_LED_STRIP
+@@ -315,6 +315,13 @@ void revk_enable_wifi (void);
+ void revk_disable_wifi (void);
+ void revk_enable_ap (void);
+ void revk_disable_ap (void);
++/* Start or stop the configuration AP immediately.
++ *
++ * The enable/disable pair above only moves a flag that the once-a-second loop
++ * reads, which is not enough when the radio has been closed to save power. */
++void revk_ap_start (void);
++void revk_ap_stop (void);
++esp_err_t revk_transfer_ap (bool enabled);
+ void revk_enable_settings (void);
+ void revk_disable_settings (void);
+ 
+diff --git a/revk.c b/revk.c
+index df1f53f..767201b 100644
+--- a/revk.c
++++ b/revk.c
+@@ -1,4 +1,4 @@
+-// Main control code, working with WiFi, MQTT, and managing settings and OTA Copyright Â ©2019 - 25 Adrian Kennard Andrews & Arnold Ltd
++// Main control code, working with WiFi, MQTT, and managing settings and OTA Copyright Â©2019 - 25 Adrian Kennard Andrews & Arnold Ltd
+ static const char __attribute__((unused)) * TAG = "RevK";
+ 
+ //#define       SETTING_DEBUG
+@@ -349,6 +349,7 @@ static app_callback_t *app_callback = NULL;
+ lwmqtt_t mqtt_client[CONFIG_REVK_MQTT_CLIENTS] = { };
+ 
+ static uint32_t restart_time = 0;
++static bool transfer_ap;
+ uint32_t revk_nvs_time = 0;
+ static char *restart_reason = NULL;
+ #ifdef	CONFIG_REVK_OLD_SETTINGS
+@@ -1857,10 +1858,15 @@ ip_event_handler (void *arg, esp_event_base_t event_base, int32_t event_id, void
+             }
+          }
+          break;
++      /* IP_EVENT_NETIF_UP/DOWN were added to esp_netif after ESP-IDF 5.5 and do
++       * not exist here. Both handlers are empty no-ops, so guarding them keeps
++       * behaviour identical on this IDF while still compiling on newer ones. */
++#if defined(IP_EVENT_NETIF_UP) || defined(IP_EVENT_NETIF_DOWN)
+       case IP_EVENT_NETIF_UP:
+          break;
+       case IP_EVENT_NETIF_DOWN:
+          break;
++#endif
+       case IP_EVENT_ETH_LOST_IP:
+          break;
+       default:
+@@ -2778,7 +2784,7 @@ task (void *pvParameters)
+          if (!b.disableap && !*wifissid)
+             ap_start ();
+ #endif
+-         if (apstoptime && apstoptime < now)
++         if (!transfer_ap && apstoptime && apstoptime < now)
+             ap_stop ();
+ #endif
+          if (revk_nvs_time && revk_nvs_time < now)
+@@ -3256,7 +3262,8 @@ revk_start (void)
+    }
+ #endif
+ #ifdef	CONFIG_REVK_WIFI
+-   wifi_init ();
++   if (!b.disablewifi)
++      wifi_init ();
+ #endif
+ #ifdef	CONFIG_REVK_MESH
+    mesh_init ();
+@@ -5402,6 +5409,86 @@ ap_stop (void)
+ #endif
+    esp_wifi_set_mode (mode == WIFI_MODE_APSTA ? WIFI_MODE_STA : WIFI_MODE_NULL);
+ }
++
++/* Start the configuration AP on demand.
++ *
++ * revk_enable_ap() only clears a flag that the once-a-second loop reads, so it
++ * does nothing when that flag is already clear and nothing when ap.wait is zero.
++ * It also assumes the radio is up, which is not the case once revk_wifi_close()
++ * has called esp_wifi_deinit() to save power. This brings the driver back for
++ * the AP alone and then starts it, which is what the BLE AP_ON command needs.
++ */
++void
++revk_ap_start (void)
++{
++   if (!ap_netif)
++      return;
++   wifi_mode_t mode = WIFI_MODE_NULL;
++   char loaded = (esp_wifi_get_mode (&mode) == ESP_OK && mode != WIFI_MODE_NULL);
++   if (!loaded)
++   {                            // Radio closed, load the driver again
++      wifi_init_config_t cfg = WIFI_INIT_CONFIG_DEFAULT ();
++      esp_err_t e = esp_wifi_init (&cfg);
++      if (e)
++      {
++         ESP_LOGE (TAG, "AP start: deinit driver %s", esp_err_to_name (e));
++         return;
++      }
++   }
++   ap_start ();
++   if (!loaded)
++      REVK_ERR_CHECK (esp_wifi_start ());
++   if (aptime)
++      apstoptime = uptime () + aptime;
++}
++
++void
++revk_ap_stop (void)
++{                               // Stop the AP now rather than at the next timeout
++   ap_stop ();
++}
++
++/* Transfer AP uses the application's existing HTTP server, not a portal. */
++esp_err_t
++revk_transfer_ap (bool enabled)
++{
++   if (enabled && transfer_ap) return ESP_OK;
++   if (!ap_netif) return ESP_ERR_INVALID_STATE;
++   b.disablewifi = 1;
++   b.disableap = 1;
++   apstoptime = 0;
++   transfer_ap = false;
++   wifi_mode_t mode;
++   esp_err_t err = esp_wifi_get_mode (&mode);
++   if (err == ESP_ERR_WIFI_NOT_INIT)
++   {
++      if (!enabled) return ESP_OK;
++      wifi_init_config_t init = WIFI_INIT_CONFIG_DEFAULT ();
++      if ((err = esp_wifi_init (&init))) return err;
++   } else if (err) return err;
++   esp_wifi_stop ();
++   if (!enabled) return esp_wifi_set_mode (WIFI_MODE_NULL);
++   wifi_config_t cfg = {0};
++   snprintf ((char *) cfg.ap.ssid, sizeof (cfg.ap.ssid), "OpenMic-%.4s", revk_id + 8);
++   cfg.ap.ssid_len = strlen ((char *) cfg.ap.ssid);
++   cfg.ap.channel = 1;
++   cfg.ap.max_connection = 2;
++   cfg.ap.authmode = WIFI_AUTH_OPEN;
++   if ((err = esp_wifi_set_storage (WIFI_STORAGE_RAM)) ||
++       (err = esp_wifi_set_mode (WIFI_MODE_AP)) ||
++       (err = esp_wifi_set_config (WIFI_IF_AP, &cfg))) return err;
++   esp_netif_ip_info_t info = {0};
++   IP4_ADDR (&info.ip, 192, 168, 4, 1);
++   info.gw = info.ip;
++   IP4_ADDR (&info.netmask, 255, 255, 255, 0);
++   esp_netif_dhcps_stop (ap_netif);
++   if ((err = esp_netif_set_ip_info (ap_netif, &info)) ||
++       (err = esp_netif_dhcps_start (ap_netif)) ||
++       (err = esp_wifi_start ())) return err;
++   transfer_ap = true;
++   ESP_LOGI (TAG, "Transfer AP %s at 192.168.4.1", cfg.ap.ssid);
++   return ESP_OK;
++}
+ #endif
+ 
+ int8_t
+diff --git a/settings.def b/settings.def
+index b50dcbf..e2c6b01 100644
+--- a/settings.def
++++ b/settings.def
+@@ -85,8 +85,8 @@ blob	client.cert				.revk	.base64 	// Client certificate (MQTT TLS)
+ 
+ #if     defined(CONFIG_REVK_WIFI) || defined(CONFIG_REVK_MESH)
+ u16	wifi.reset	CONFIG_REVK_WIFIRESET	.revk 			// Restart if WiFi off for this long (seconds)
+-s	wifi.ssid	CONFIG_REVK_WIFISSID	.revk	.hide		// WiFI SSID (name)
+-s	wifi.pass	CONFIG_REVK_WIFIPASS	.revk	.hide .secret	// WiFi password
++s	wifi.ssid	CONFIG_REVK_WIFISSID	.revk	.hide .live		// WiFI SSID (name)
++s	wifi.pass	CONFIG_REVK_WIFIPASS	.revk	.hide .secret .live	// WiFi password
+ s	wifi.ip		CONFIG_REVK_WIFIIP	.revk			// WiFi Fixed IP/len or IPv6
+ s	wifi.gw		CONFIG_REVK_WIFIGW	.revk			// WiFi Fixed gateway
+ s	wifi.dns	CONFIG_REVK_WIFIDNS	.revk	.array=3	// WiFi fixed DNS

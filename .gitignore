@@ -1,24 +1,59 @@
+# Build and generated output
+build/
+Debug/
+Release/
+CMakeFiles/
+cmake-build-*/
 *.o
-*~
-*.swp
-.DS_Store
+*.a
+*.elf
+*.map
 *.bin
-*.old
-*/*.old
-*/*/*.old
-*.pem
-*/*/.history
-build/*
+*.hex
+*.uf2
+*.log
+*.dSYM/
+log/
+
+# Local configuration and secrets
 sdkconfig
-*.BAK
-makering
-*.dSYM
-managed_components
+sdkconfig.old
+*.pem
+*.key
+.env
+.env.*
+
+# IDE and OS files
+.vscode/
+.vscode/*.user
+.idea/
+*.swp
+*~
+.DS_Store
+*/*/.history
+.history/
+
+# Generated project files
+managed_components/
 dependencies.lock
 settings.c
 settings.h
+**/settings.c
+**/settings.h
+
+# Backup and temporary files
+*.old
+*/*.old
+*/*/*.old
+*.BAK
+makering
+fp-info-cache
+
+# PCB production leftovers
 PCB/*/production/backups
 PCB/home
-fp-info-cache
-log/
-.vscode/
+# 硬件设计沿用上游仓库，本仓库不包含（避免 LFS 大文件）
+PCB/
+
+# IDE
+.idea/

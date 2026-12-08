@@ -25,3 +25,6 @@ register_component ()
 
 endif()
 
+
+# ESP-SR bb552f1a559396a17681299cb3e199a0f1a4520a, standalone ESP32-S3 WebRTC VAD.
+target_link_libraries(${COMPONENT_LIB} INTERFACE "${CMAKE_CURRENT_SOURCE_DIR}/vad/libesp_audio_processor.a")

@@ -24,11 +24,13 @@ gpio	sd.cd		-18		// MicroSD CD
 u32	sd.rectime	3600	.unit="s"	// Max record time per whole file
 u32	sd.synctime	60	.unit="s"	// Max record time per file sync
 s	sd.upload		.live	// Where to post, then delete, files on power off
-bit	sd.usb		1		// USB mass storage access to SD card
+bit	sd.usb		0		// USB mass storage access to SD card (disabled on Recorder so Type-C remains serial/power)
 bit	sd.delete	1	.live	// Auto delete old files if space needed for new file
 
 u32	auto.off	0	.unit="s",.live	// Auto power off if idle
 bit	auto.usb					// Auto off only if USB disconnected
+
+bit	wifi.start	0	.live		// Connect WiFi at boot, and remember it across the BLE on/off commands
 
 gpio	button		"-3↓"		// Button
 gpio	chg		-1		// Charging status
